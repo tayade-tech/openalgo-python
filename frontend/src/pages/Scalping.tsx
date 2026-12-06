@@ -1,7 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Smartphone } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { scalpingApi } from '@/api/scalping'
 import { type QuotesData, tradingApi } from '@/api/trading'
+import { MobileHorizontalScalping } from '@/components/scalping/MobileHorizontalScalping'
 import { ScalpChart } from '@/components/scalping/ScalpChart'
 import { SetSLDialog } from '@/components/scalping/SetSLDialog'
 import { useSocketContext } from '@/components/socket/SocketProvider'
@@ -277,7 +280,19 @@ export default function Scalping() {
   const apiKey = useAuthStore((s) => s.apiKey)
   const user = useAuthStore((s) => s.user)
   const appMode = useThemeStore((s) => s.appMode) // 'live' | 'analyzer'
+  const toggleAppMode = useThemeStore((s) => s.toggleAppMode)
+  const isTogglingMode = useThemeStore((s) => s.isTogglingMode)
   const queryClient = useQueryClient()
+
+  const handleToggleAppMode = useCallback(async () => {
+    const result = await toggleAppMode()
+    if (result.success) {
+      const newMode = useThemeStore.getState().appMode
+      showToast.success(`Switched to ${newMode === 'live' ? 'Live' : 'Analyze'} mode`)
+    } else if (result.message && result.message !== 'Already toggling') {
+      showToast.error(result.message)
+    }
+  }, [toggleAppMode])
 
   // Exchange / segment. NSE/BSE = Equity; NFO/BFO/MCX/CDS = derivatives with
   // Options (dual-leg CE/PE) or Futures (single instrument). Default = NFO.
@@ -321,6 +336,50 @@ export default function Scalping() {
   // Shared timeframe for the live charts (OpenAlgo interval format). One switch
   // flips every chart (CE / underlying / PE, or the single instrument) at once.
   const [chartTf, setChartTf] = useState<string>(loadChartTf)
+
+  // Mobile horizontal (landscape) compact cockpit: auto-activates on mobile
+  // landscape screens (max-height: 540px, orientation: landscape, max-width: 960px),
+  // and can also be toggled manually from the header or exited anytime.
+  const [isMobileLandscape, setIsMobileLandscape] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia('(max-height: 540px) and (orientation: landscape) and (max-width: 960px)').matches
+  })
+  const [horizontalOverride, setHorizontalOverride] = useState<boolean | null>(null)
+  const isHorizontalView = horizontalOverride ?? isMobileLandscape
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const checkLandscape = () => {
+      const matched =
+        typeof window.matchMedia === 'function'
+          ? window.matchMedia(
+              '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+            ).matches
+          : window.innerHeight <= 540 &&
+            window.innerWidth <= 960 &&
+            window.innerWidth > window.innerHeight
+      setIsMobileLandscape(matched)
+      // Reset manual exit override when leaving mobile landscape so rotating back activates cleanly
+      if (!matched) setHorizontalOverride((prev) => (prev === false ? null : prev))
+    }
+
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(
+            '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+          )
+        : null
+
+    checkLandscape()
+    mq?.addEventListener('change', checkLandscape)
+    window.addEventListener('resize', checkLandscape)
+    window.addEventListener('orientationchange', checkLandscape)
+    return () => {
+      mq?.removeEventListener('change', checkLandscape)
+      window.removeEventListener('resize', checkLandscape)
+      window.removeEventListener('orientationchange', checkLandscape)
+    }
+  }, [])
 
   // Global predefined SL / Target — when enabled, auto-attached to every new entry.
   // Value is in points or percent of entry (default points).
@@ -494,13 +553,13 @@ export default function Scalping() {
     () =>
       instrument
         ? {
-            symbol: instrument.symbol,
-            exchange: instrument.exchange,
-            optionType: 'CE', // unused for non-options; kept for the shared leg shape
-            strike: 0,
-            lotsize: instrument.lotsize || 1,
-            tickSize: 0,
-          }
+          symbol: instrument.symbol,
+          exchange: instrument.exchange,
+          optionType: 'CE', // unused for non-options; kept for the shared leg shape
+          strike: 0,
+          lotsize: instrument.lotsize || 1,
+          tickSize: 0,
+        }
         : null,
     [instrument]
   )
@@ -678,7 +737,7 @@ export default function Scalping() {
           }
           setMqMap(next)
         })
-        .catch(() => {})
+        .catch(() => { })
     }
     fetchMq()
     const id = window.setInterval(fetchMq, 30_000)
@@ -793,11 +852,11 @@ export default function Scalping() {
     : undefined
   const slDialogPos = slDialogTarget
     ? positions.find(
-        (p) =>
-          p.symbol === slDialogTarget.symbol &&
-          p.exchange === slDialogTarget.exchange &&
-          p.product === slDialogTarget.product
-      )
+      (p) =>
+        p.symbol === slDialogTarget.symbol &&
+        p.exchange === slDialogTarget.exchange &&
+        p.product === slDialogTarget.product
+    )
     : undefined
   const slDialogEntry = slDialogPos?.average_price ?? slDialogTick?.ltp ?? 0
   // A stop-loss is only meaningful for an actual open position — qty is 0 when
@@ -809,13 +868,13 @@ export default function Scalping() {
   const slDialogSide: ScalpingAction = slDialogPos && slDialogPos.quantity < 0 ? 'SELL' : 'BUY'
   const slDialogLeg: SelectedLeg | null = slDialogTarget
     ? {
-        symbol: slDialogTarget.symbol,
-        exchange: slDialogTarget.exchange,
-        optionType: slDialogTarget.optionType,
-        strike: 0,
-        lotsize: 0,
-        tickSize: 0,
-      }
+      symbol: slDialogTarget.symbol,
+      exchange: slDialogTarget.exchange,
+      optionType: slDialogTarget.optionType,
+      strike: 0,
+      lotsize: 0,
+      tickSize: 0,
+    }
     : null
   const slDialogExisting = slDialogTarget
     ? findLegSL(slMap, slDialogTarget.symbol, slDialogTarget.exchange, slDialogTarget.product)
@@ -871,7 +930,7 @@ export default function Scalping() {
       .then((resp) => {
         if (resp.status === 'success') setPendingLimits(resp.data)
       })
-      .catch(() => {})
+      .catch(() => { })
   }, [])
 
   const doCancelLimit = useCallback(
@@ -1113,6 +1172,7 @@ export default function Scalping() {
           action,
           quantity: Math.abs(row.netQty),
           product: row.product,
+          ltp: row.ltp > 0 ? row.ltp : undefined,
         })
         if (res.status !== 'success' && appMode === 'live') {
           showToast.error(res.message ?? 'Close failed', 'orders')
@@ -1226,11 +1286,134 @@ export default function Scalping() {
         ? { label: 'Connecting…', variant: 'secondary' as const }
         : { label: 'Disconnected', variant: 'destructive' as const }
 
+  const horizontalCockpit = isHorizontalView ? (
+    <MobileHorizontalScalping
+      armed={armed}
+      setArmed={setArmed}
+      onExit={() => setHorizontalOverride(false)}
+      wsBadge={wsBadge}
+      isAuthenticated={isAuthenticated}
+      isFallbackMode={isFallbackMode}
+      lastLatencyMs={lastLatencyMs}
+      appMode={appMode}
+      isTogglingMode={isTogglingMode}
+      onToggleAppMode={handleToggleAppMode}
+      exchanges={EXCHANGES}
+      exchange={exchange}
+      setExchange={(v) => setExchange(v as ScalpingExchange)}
+      segment={segment}
+      setSegment={setSegment}
+      isEquityExch={isEquityExch}
+      optionsMode={optionsMode}
+      isSingle={isSingle}
+      underlying={underlying}
+      allUnderlyings={allUnderlyings}
+      onSelectUnderlying={(nm) => {
+        setUnderlying(nm)
+        setUnderlyingQuery('')
+        setUnderlyingOpen(false)
+        setExpiry('')
+        setCeStrike('')
+        setPeStrike('')
+        setInstrument(null)
+      }}
+      expiry={expiry}
+      setExpiry={setExpiry}
+      expiries={expiries}
+      ceStrike={ceStrike}
+      setCeStrike={setCeStrike}
+      peStrike={peStrike}
+      setPeStrike={setPeStrike}
+      chain={chain}
+      foExchange={foExchange}
+      instrument={instrument}
+      setInstrument={setInstrument}
+      searchQuery={searchQuery}
+      setSearchQuery={setSearchQuery}
+      equityResults={equityResults}
+      futContracts={futContracts}
+      lots={lots}
+      setLots={setLots}
+      setLotsDirect={setLots}
+      maxLots={maxLots}
+      equityShares={equityShares}
+      setEquityShares={setEquityShares}
+      setEquitySharesDirect={setEquityShares}
+      product={product}
+      setProduct={setProduct}
+      orderType={orderType}
+      setOrderType={setOrderType}
+      limitPrice={limitPrice}
+      setLimitPrice={setLimitPrice}
+      predefSlOn={predefSlOn}
+      setPredefSlOn={setPredefSlOn}
+      predefSlValue={predefSlValue}
+      setPredefSlValue={setPredefSlValue}
+      predefSlUnit={predefSlUnit}
+      setPredefSlUnit={setPredefSlUnit}
+      predefTgtOn={predefTgtOn}
+      setPredefTgtOn={setPredefTgtOn}
+      predefTgtValue={predefTgtValue}
+      setPredefTgtValue={setPredefTgtValue}
+      predefTgtUnit={predefTgtUnit}
+      setPredefTgtUnit={setPredefTgtUnit}
+      activeLotsize={activeLotsize}
+      perOrderLots={perOrderLots}
+      ceOrderValue={ceOrderValue}
+      peOrderValue={peOrderValue}
+      orderValue={orderValue}
+      formatOrderValue={(n) => formatOrderValue.compact.format(n)}
+      netQty={netQty}
+      mtm={mtm}
+      ceLeg={ceLeg}
+      peLeg={peLeg}
+      singleLeg={singleLeg}
+      ceTick={ceTick}
+      peTick={peTick}
+      singleTick={singleTick}
+      underlyingTick={underlyingTick}
+      underlyingSym={underlyingSym}
+      underlyingExch={underlyingExch}
+      chartTf={chartTf}
+      setChartTf={setChartTf}
+      chartTimeframes={CHART_TIMEFRAMES}
+      onSubmitOrder={submitOrder}
+      onCloseAll={doCloseAll}
+      onCancelAll={doCancelAll}
+      onCloseRow={doCloseRow}
+      onOpenRowSL={(r) =>
+        setSlDialogTarget({
+          symbol: r.symbol,
+          exchange: r.exchange,
+          product: r.product,
+          optionType: r.symbol.endsWith('PE') ? 'PE' : 'CE',
+        })
+      }
+      positionRows={positionRows}
+      pendingLimits={pendingLimits}
+      onCancelLimit={doCancelLimit}
+    />
+  ) : null
+
   return (
     <div className="space-y-4 p-4">
-      <div className="flex items-center justify-between">
+      {horizontalCockpit && typeof document !== 'undefined'
+        ? createPortal(horizontalCockpit, document.body)
+        : horizontalCockpit}
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-bold">Scalping Terminal</h1>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setHorizontalOverride(true)}
+            title="Switch to compact Mobile Horizontal layout"
+            className="gap-1.5"
+          >
+            <Smartphone className="h-4 w-4 rotate-90" />
+            <span className="hidden sm:inline">Horizontal View</span>
+          </Button>
           {lastLatencyMs != null && (
             <span className="font-mono text-xs text-muted-foreground">order {lastLatencyMs}ms</span>
           )}
@@ -1344,9 +1527,8 @@ export default function Scalping() {
                     <button
                       type="button"
                       key={nm}
-                      className={`block w-full px-3 py-1.5 text-left font-mono text-sm hover:bg-muted ${
-                        nm === underlying ? 'bg-muted' : ''
-                      }`}
+                      className={`block w-full px-3 py-1.5 text-left font-mono text-sm hover:bg-muted ${nm === underlying ? 'bg-muted' : ''
+                        }`}
                       onMouseDown={(ev) => ev.preventDefault()}
                       onClick={() => {
                         setUnderlying(nm)
@@ -1524,11 +1706,10 @@ export default function Scalping() {
                   type="button"
                   key={tf}
                   onClick={() => setChartTf(tf)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    chartTf === tf
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${chartTf === tf
                       ? 'bg-primary text-primary-foreground'
                       : 'text-muted-foreground hover:text-foreground'
-                  }`}
+                    }`}
                 >
                   {tf}
                 </button>
@@ -1539,6 +1720,7 @@ export default function Scalping() {
       </div>
 
       {showCharts &&
+        !isHorizontalView &&
         (isSingle ? (
           <div className="grid grid-cols-1 gap-3">
             <div className="h-[340px]">
@@ -1769,29 +1951,29 @@ export default function Scalping() {
               )}
               {optionsMode
                 ? (ceOrderValue !== null || peOrderValue !== null) && (
-                    <span
-                      title={`Approximate capital for this order at the live premium. CE ${formatOrderValue.fmt.format(ceOrderValue ?? 0)} · PE ${formatOrderValue.fmt.format(peOrderValue ?? 0)} — actual margin the broker blocks may differ.`}
-                    >
-                      Order Value:{' '}
-                      <span className="font-semibold">
-                        CE {formatOrderValue.compact.format(ceOrderValue ?? 0)}
-                      </span>
-                      {' · '}
-                      <span className="font-semibold">
-                        PE {formatOrderValue.compact.format(peOrderValue ?? 0)}
-                      </span>
+                  <span
+                    title={`Approximate capital for this order at the live premium. CE ${formatOrderValue.fmt.format(ceOrderValue ?? 0)} · PE ${formatOrderValue.fmt.format(peOrderValue ?? 0)} — actual margin the broker blocks may differ.`}
+                  >
+                    Order Value:{' '}
+                    <span className="font-semibold">
+                      CE {formatOrderValue.compact.format(ceOrderValue ?? 0)}
                     </span>
-                  )
+                    {' · '}
+                    <span className="font-semibold">
+                      PE {formatOrderValue.compact.format(peOrderValue ?? 0)}
+                    </span>
+                  </span>
+                )
                 : orderValue !== null && (
-                    <span
-                      title={`Approximate capital for this order at the live price (actual margin the broker blocks may differ). ${formatOrderValue.fmt.format(orderValue)}`}
-                    >
-                      Order Value:{' '}
-                      <span className="font-semibold">
-                        {formatOrderValue.compact.format(orderValue)}
-                      </span>
+                  <span
+                    title={`Approximate capital for this order at the live price (actual margin the broker blocks may differ). ${formatOrderValue.fmt.format(orderValue)}`}
+                  >
+                    Order Value:{' '}
+                    <span className="font-semibold">
+                      {formatOrderValue.compact.format(orderValue)}
                     </span>
-                  )}
+                  </span>
+                )}
               <span>
                 Net Qty: <span className="font-semibold">{netQty}</span>
               </span>
@@ -2151,7 +2333,7 @@ export default function Scalping() {
         onClear={
           slDialogExisting && slDialogTarget
             ? () =>
-                clearSL(slDialogTarget.symbol, slDialogTarget.exchange, slDialogExisting.product)
+              clearSL(slDialogTarget.symbol, slDialogTarget.exchange, slDialogExisting.product)
             : undefined
         }
       />

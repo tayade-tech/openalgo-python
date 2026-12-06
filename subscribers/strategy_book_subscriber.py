@@ -15,7 +15,7 @@ covers either mode, and orders placed through ``/api/v1`` are tracked exactly
 like Flow-placed ones as long as they carry a ``strategy``.
 """
 
-from database.strategy_book_db import apply_fill, record_order_tag
+from database.strategy_book_db import apply_fill, record_order_tag, record_order_tags_batch
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -70,6 +70,8 @@ def on_batch_completed(event) -> None:
     default_symbol = getattr(event, "symbol", "") or ""
     default_exchange = getattr(event, "exchange", "") or ""
     default_product = getattr(event, "product", "") or _request_field(event, "product")
+
+    tags_to_record = []
     for leg in results:
         if not isinstance(leg, dict):
             continue
@@ -85,14 +87,14 @@ def on_batch_completed(event) -> None:
                 child_orderid = child.get("orderid") or child.get("order_id") or ""
                 if not child_orderid:
                     continue
-                record_order_tag(
-                    orderid=str(child_orderid),
-                    user_id=user_id,
-                    strategy=strategy,
-                    symbol=leg.get("symbol") or default_symbol,
-                    exchange=leg.get("exchange") or default_exchange,
-                    product=leg.get("product") or default_product,
-                )
+                tags_to_record.append({
+                    "orderid": str(child_orderid),
+                    "user_id": user_id,
+                    "strategy": strategy,
+                    "symbol": leg.get("symbol") or default_symbol,
+                    "exchange": leg.get("exchange") or default_exchange,
+                    "product": leg.get("product") or default_product,
+                })
             continue
 
         orderid = leg.get("orderid") or leg.get("order_id") or ""
@@ -110,14 +112,17 @@ def on_batch_completed(event) -> None:
                 f"product={product!r})"
             )
             continue
-        record_order_tag(
-            orderid=str(orderid),
-            user_id=user_id,
-            strategy=strategy,
-            symbol=symbol,
-            exchange=exchange,
-            product=product,
-        )
+        tags_to_record.append({
+            "orderid": str(orderid),
+            "user_id": user_id,
+            "strategy": strategy,
+            "symbol": symbol,
+            "exchange": exchange,
+            "product": product,
+        })
+
+    if tags_to_record:
+        record_order_tags_batch(tags_to_record)
 
 
 def on_order_update(event) -> None:

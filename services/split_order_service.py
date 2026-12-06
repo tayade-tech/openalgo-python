@@ -141,7 +141,11 @@ def place_single_order(
 
 
 def split_order_with_auth(
-    split_data: dict[str, Any], auth_token: str, broker: str, original_data: dict[str, Any]
+    split_data: dict[str, Any],
+    auth_token: str,
+    broker: str,
+    original_data: dict[str, Any],
+    prefetched_quote: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], int]:
     """
     Split a large order into multiple orders of specified size using provided auth token.
@@ -231,24 +235,37 @@ def split_order_with_auth(
 
         analyze_results = []
 
-        # Pre-fetch quote once for the symbol — all split orders share the
-        # same symbol, so N individual REST calls are redundant.
-        prefetched_quote = None
-        try:
-            from services.quotes_service import get_quotes
-            success_q, q_response, _ = get_quotes(
-                symbol=split_data.get("symbol"),
-                exchange=split_data.get("exchange"),
-                api_key=api_key,
-            )
-            if success_q and "data" in q_response:
-                prefetched_quote = q_response["data"]
-                logger.info(
-                    f"Pre-fetched quote for split order: {split_data.get('symbol')} "
-                    f"LTP={prefetched_quote.get('ltp')}"
+        # Check if caller already provided a valid prefetched quote (e.g. scalping tick),
+        # avoiding a redundant REST quote fetch.
+        quote_to_use = None
+        if prefetched_quote and isinstance(prefetched_quote, dict):
+            try:
+                if float(prefetched_quote.get("ltp") or 0) > 0:
+                    quote_to_use = prefetched_quote
+            except (TypeError, ValueError):
+                quote_to_use = None
+
+        if quote_to_use is None:
+            # Pre-fetch quote once for the symbol — all split orders share the
+            # same symbol, so N individual REST calls are redundant.
+            try:
+                from services.quotes_service import get_quotes
+
+                success_q, q_response, _ = get_quotes(
+                    symbol=split_data.get("symbol"),
+                    exchange=split_data.get("exchange"),
+                    api_key=api_key,
                 )
-        except Exception as e:
-            logger.debug(f"Quote pre-fetch failed for split order, falling back to per-order fetch: {e}")
+                if success_q and "data" in q_response:
+                    quote_to_use = q_response["data"]
+                    logger.info(
+                        f"Pre-fetched quote for split order: {split_data.get('symbol')} "
+                        f"LTP={quote_to_use.get('ltp')}"
+                    )
+            except Exception as e:
+                logger.debug(
+                    f"Quote pre-fetch failed for split order, falling back to per-order fetch: {e}"
+                )
 
         # Place full-size orders in sandbox
         for i in range(num_full_orders):
@@ -258,8 +275,10 @@ def split_order_with_auth(
 
             # Place order in sandbox with pre-fetched quote
             success, response, status_code = sandbox_place_order(
-                order_data, api_key, {"apikey": api_key, "order_type": "split"},
-                prefetched_quote=prefetched_quote,
+                order_data,
+                api_key,
+                {"apikey": api_key, "order_type": "split"},
+                prefetched_quote=quote_to_use,
             )
 
             if success:
@@ -289,7 +308,7 @@ def split_order_with_auth(
 
             success, response, status_code = sandbox_place_order(
                 order_data, api_key, {"apikey": api_key, "order_type": "split"},
-                prefetched_quote=prefetched_quote,
+                prefetched_quote=quote_to_use,
             )
 
             if success:
@@ -419,6 +438,7 @@ def split_order(
     api_key: str | None = None,
     auth_token: str | None = None,
     broker: str | None = None,
+    prefetched_quote: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], int]:
     """
     Split a large order into multiple orders of specified size.
@@ -429,6 +449,7 @@ def split_order(
         api_key: OpenAlgo API key (for API-based calls)
         auth_token: Direct broker authentication token (for internal calls)
         broker: Direct broker name (for internal calls)
+        prefetched_quote: Pre-fetched quote dictionary to avoid redundant quote fetches
 
     Returns:
         Tuple containing:
@@ -458,11 +479,15 @@ def split_order(
             # Skip logging for invalid API keys to prevent database flooding
             return False, error_response, 403
 
-        return split_order_with_auth(split_data, AUTH_TOKEN, broker_name, original_data)
+        return split_order_with_auth(
+            split_data, AUTH_TOKEN, broker_name, original_data, prefetched_quote=prefetched_quote
+        )
 
     # Case 2: Direct internal call with auth_token and broker
     elif auth_token and broker:
-        return split_order_with_auth(split_data, auth_token, broker, original_data)
+        return split_order_with_auth(
+            split_data, auth_token, broker, original_data, prefetched_quote=prefetched_quote
+        )
 
     # Case 3: Invalid parameters
     else:

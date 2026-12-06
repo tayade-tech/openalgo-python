@@ -822,7 +822,11 @@ def _place_entry(
             "product": product,
         }
         success, response, status_code = split_order(
-            split_data=split_data, api_key=api_key, auth_token=auth_token, broker=broker
+            split_data=split_data,
+            api_key=api_key,
+            auth_token=auth_token,
+            broker=broker,
+            prefetched_quote=prefetched_quote,
         )
     else:
         from services.place_order_service import place_order
@@ -955,7 +959,9 @@ def cancel_limit():
     return jsonify({"status": "success", "data": row})
 
 
-def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, broker, api_key):
+def _reducing_exit(
+    symbol, exchange, product, action, quantity, auth_token, broker, api_key, ltp=None
+):
     """Freeze-safe, whole-lot risk-reducing exit. Returns (success, response, code).
 
     Requires whole-lot quantities for derivatives and splits into freeze-sized
@@ -963,6 +969,15 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
     freeze limit. Used by both close_leg (single) and close_all (per scalping
     position).
     """
+    prefetched_quote = None
+    if ltp is not None:
+        try:
+            ltp_val = float(ltp)
+            if ltp_val > 0:
+                prefetched_quote = {"ltp": ltp_val}
+        except (TypeError, ValueError):
+            prefetched_quote = None
+
     split_chunk = 0  # max whole-lot quantity per order (0 => no chunking)
     if _is_derivative(exchange):
         lotsize, chunk = _lot_rules(symbol, exchange)
@@ -996,7 +1011,11 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
             "product": product,
         }
         success, response, status_code = split_order(
-            split_data=split_data, api_key=api_key, auth_token=auth_token, broker=broker
+            split_data=split_data,
+            api_key=api_key,
+            auth_token=auth_token,
+            broker=broker,
+            prefetched_quote=prefetched_quote,
         )
         # A split with failed chunks is NOT a success: part of the position
         # is still open, so callers (the risk monitor's SL/target exit, manual
@@ -1047,7 +1066,13 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
         "product": product,
         "quantity": quantity,
     }
-    return place_order(order_data=order_data, api_key=api_key, auth_token=auth_token, broker=broker)
+    return place_order(
+        order_data=order_data,
+        api_key=api_key,
+        auth_token=auth_token,
+        broker=broker,
+        prefetched_quote=prefetched_quote,
+    )
 
 
 @scalping_bp.route("/scalping/api/close_leg", methods=["POST"])
@@ -1060,6 +1085,11 @@ def close_leg():
     exchange = (data.get("exchange") or "").strip().upper()
     action = (data.get("action") or "").strip().upper()
     product = (data.get("product") or "NRML").strip().upper()
+    try:
+        raw_ltp = data.get("ltp")
+        ltp = float(raw_ltp) if raw_ltp is not None else None
+    except (TypeError, ValueError):
+        ltp = None
 
     try:
         quantity = int(data.get("quantity", 0))
@@ -1086,7 +1116,7 @@ def close_leg():
         return jsonify(err), code
 
     success, response, status_code = _reducing_exit(
-        symbol, exchange, product, action, quantity, auth_token, broker, api_key
+        symbol, exchange, product, action, quantity, auth_token, broker, api_key, ltp=ltp
     )
     return jsonify(response), status_code
 

@@ -32,6 +32,7 @@ read time in `services/strategy_pnl_service.py`.
 
 import os
 import threading
+import time
 from datetime import datetime, timedelta
 
 from sqlalchemy import (
@@ -289,6 +290,77 @@ def _record_order_tag_locked(
     return True
 
 
+def record_order_tags_batch(tags: list[dict[str, str]]) -> int:
+    """Remember which strategy placed a batch of orders in a single transaction.
+
+    Ignores duplicates. Takes _fill_lock across all tags in the batch, performs a
+    single commit for all newly added tags, and drains any buffered fills.
+    """
+    if not tags:
+        return 0
+    with _fill_lock:
+        return _record_order_tags_batch_locked(tags)
+
+
+def _record_order_tags_batch_locked(tags: list[dict[str, str]]) -> int:
+    valid_tags = [
+        t for t in tags if isinstance(t, dict) and t.get("orderid") and t.get("strategy")
+    ]
+    if not valid_tags:
+        return 0
+
+    orderids = [str(t["orderid"]) for t in valid_tags]
+    try:
+        existing_rows = (
+            db_session.query(StrategyOrderTag.orderid)
+            .filter(StrategyOrderTag.orderid.in_(orderids))
+            .all()
+        )
+        existing_orderids = {row[0] for row in existing_rows}
+
+        added = 0
+        for t in valid_tags:
+            oid = str(t["orderid"])
+            if oid in existing_orderids:
+                continue
+            db_session.add(
+                StrategyOrderTag(
+                    orderid=oid,
+                    user_id=str(t.get("user_id") or ""),
+                    strategy=str(t["strategy"]),
+                    symbol=str(t.get("symbol") or ""),
+                    exchange=str(t.get("exchange") or ""),
+                    product=str(t.get("product") or ""),
+                )
+            )
+            existing_orderids.add(oid)
+            added += 1
+
+        if added > 0:
+            db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception(f"Could not batch tag {len(valid_tags)} orders with strategy")
+        return 0
+
+    # Drain any fills that arrived before their tag was recorded
+    try:
+        pending_oids = {
+            row[0]
+            for row in db_session.query(StrategyPendingFill.orderid)
+            .filter(StrategyPendingFill.orderid.in_(orderids))
+            .all()
+        }
+    except Exception:
+        db_session.rollback()
+        pending_oids = set(orderids)
+
+    for oid in pending_oids:
+        _drain_pending_fills(oid)
+
+    return added
+
+
 def _drain_pending_fills(orderid: str) -> None:
     """Apply any fills that arrived before this order's tag was recorded.
 
@@ -325,6 +397,10 @@ def _drain_pending_fills(orderid: str) -> None:
             logger.exception(f"Could not apply buffered fill {row_id} for order {orderid}")
 
 
+_last_prune_pending_fills_time = 0.0
+_PRUNE_PENDING_INTERVAL_SECONDS = 60.0
+
+
 def _buffer_fill(orderid: str, filled_quantity: float, average_price: float, action: str) -> None:
     """Hold a fill until its order tag is recorded.
 
@@ -335,7 +411,12 @@ def _buffer_fill(orderid: str, filled_quantity: float, average_price: float, act
     if not orderid:
         return
     try:
-        _prune_pending_fills()
+        global _last_prune_pending_fills_time
+        now = time.monotonic()
+        if now - _last_prune_pending_fills_time >= _PRUNE_PENDING_INTERVAL_SECONDS:
+            _prune_pending_fills()
+            _last_prune_pending_fills_time = now
+
         db_session.add(
             StrategyPendingFill(
                 orderid=str(orderid),

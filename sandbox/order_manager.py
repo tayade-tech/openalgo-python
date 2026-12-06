@@ -481,10 +481,8 @@ class OrderManager:
                     400,
                 )
 
-            # Check if this order will close/reduce/reverse an existing position
-            existing_position = SandboxPositions.query.filter_by(
-                user_id=self.user_id, symbol=symbol, exchange=exchange, product=product
-            ).first()
+            # Reuse the existing position fetched above to avoid a duplicate query.
+            existing_position = temp_existing_position
 
             # Calculate margin to block based on position impact
             actual_margin_to_block = margin_required
@@ -679,6 +677,26 @@ class OrderManager:
 
             db_session.add(order)
             db_session.commit()
+
+            # Tag the strategy immediately in sandbox so that marketable orders (which
+            # execute synchronously below and publish fill events) find their tag without
+            # hitting the strategy_pending_fills buffering and pruning path.
+            if strategy:
+                try:
+                    from database.strategy_book_db import record_order_tag
+
+                    record_order_tag(
+                        orderid=str(orderid),
+                        user_id=str(self.user_id),
+                        strategy=strategy,
+                        symbol=symbol,
+                        exchange=exchange,
+                        product=product,
+                    )
+                except Exception as e:
+                    logger.debug(
+                        f"Failed to record strategy tag for sandbox order {orderid}: {e}"
+                    )
 
             logger.info(f"Order placed: {orderid} - {symbol} {action} {quantity} @ {price_type}")
 
