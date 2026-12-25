@@ -84,6 +84,8 @@ def get_intervals_with_auth(auth_token: str, broker: str) -> tuple[bool, dict[st
             "days": sorted([k for k in offered if k == "D"]),
             "weeks": sorted([k for k in offered if k == "W"]),
             "months": sorted([k for k in offered if k == "M"]),
+            "quarters": sorted([k for k in offered if k == "Q"]),
+            "years": sorted([k for k in offered if k == "Y"]),
         }
 
         return True, {"status": "success", "data": intervals}, 200

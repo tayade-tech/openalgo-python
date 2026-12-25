@@ -150,6 +150,7 @@ export interface DrawStats {
 
 import type { AgentChartCommand } from '@/lib/agent/stream'
 import type { AppMode, ThemeMode } from '@/stores/themeStore'
+import { ensureCalendarIntervals } from '../chart/intervalRegistry'
 import {
   type AlertChart,
   type AlertDrawings,
@@ -2169,6 +2170,7 @@ export class TradingTerminal {
     const { mode, appMode } = this.getTheme()
     const theme = buildChartTheme(mode, appMode)
     this.chartTheme = theme
+    ensureCalendarIntervals()
     this.chart = createChart(this.container, {
       priceAxisWidth: 78,
       theme,

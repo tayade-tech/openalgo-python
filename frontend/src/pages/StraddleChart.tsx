@@ -14,6 +14,7 @@ import {
   type StraddleDataPoint,
   straddleChartApi,
 } from '@/api/straddle-chart'
+import { BarCountdownBadge } from '@/components/chart/BarCountdownBadge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -33,6 +34,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useSupportedExchanges } from '@/hooks/useSupportedExchanges'
+import { ALL_CHART_INTERVALS, mergeIntervalOptions } from '@/lib/chart/barTimer'
 import { useThemeStore } from '@/stores/themeStore'
 import { showToast } from '@/utils/toast'
 
@@ -499,18 +501,24 @@ export default function StraddleChart() {
       try {
         const res = await straddleChartApi.getIntervals()
         if (res.status === 'success' && res.data) {
-          const all = [
+          const raw = [
             ...(res.data.seconds || []),
             ...(res.data.minutes || []),
             ...(res.data.hours || []),
+            ...(res.data.days || []),
+            ...(res.data.weeks || []),
+            ...(res.data.months || []),
+            ...(res.data.quarters || []),
+            ...(res.data.years || []),
           ]
-          setIntervals(all.length > 0 ? all : ['1m', '3m', '5m', '10m', '15m', '30m', '1h'])
-          if (all.length > 0 && !all.includes(selectedInterval)) {
+          const all = mergeIntervalOptions(raw)
+          setIntervals(all)
+          if (!all.includes(selectedInterval)) {
             setSelectedInterval(all.includes('1m') ? '1m' : all[0])
           }
         }
       } catch {
-        setIntervals(['1m', '3m', '5m', '10m', '15m', '30m', '1h'])
+        setIntervals([...ALL_CHART_INTERVALS])
       }
     }
     fetchIntervals()
@@ -764,6 +772,11 @@ export default function StraddleChart() {
               ref={chartContainerRef}
               className="relative w-full rounded-lg border border-border/50"
               style={{ height: CHART_HEIGHT }}
+            />
+            <BarCountdownBadge
+              interval={selectedInterval}
+              showInterval
+              className="absolute right-2 top-2 z-10"
             />
             {isLoading && (
               <div className="absolute inset-0 flex items-center justify-center bg-background/60 rounded-lg">

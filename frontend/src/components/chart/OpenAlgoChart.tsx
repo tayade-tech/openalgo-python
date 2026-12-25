@@ -346,6 +346,7 @@ export function OpenAlgoChart({
         interval: startInterval,
         chartType: p.chartType,
         theme: buildChartTheme(theme.mode, theme.appMode),
+        axisChrome: { sessionClock: { showOffset: true }, barCountdown: true },
         // The widget's own clock, in milliseconds, which is what sizes the
         // opening load window.
         now: () => (latest.current.dataEndsAt ?? Math.floor(Date.now() / 1000)) * 1000,

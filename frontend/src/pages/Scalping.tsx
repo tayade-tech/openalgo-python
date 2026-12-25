@@ -33,6 +33,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useMarketData } from '@/hooks/useMarketData'
 import { useOrderEventRefresh } from '@/hooks/useOrderEventRefresh'
 import { findLegSL, type SLState, useTrailingSL } from '@/hooks/useTrailingSL'
+import { ALL_CHART_INTERVALS, formatIntervalLabel } from '@/lib/chart/barTimer'
+import { estimateOrderCharges, estimateTradesCharges } from '@/lib/scalpingFees'
 import { priceDecimals } from '@/lib/scalpingPrice'
 import { buildPositionRows } from '@/lib/scalpingRows'
 import { mergeTick, type TickView } from '@/lib/scalpingTick'
@@ -65,7 +67,8 @@ const ARMED_STORAGE_KEY = 'scalping.armed'
 // them off unless wanted spares CPU/network. The choice persists across reloads.
 const CHARTS_STORAGE_KEY = 'scalping.showCharts'
 const CHART_TF_STORAGE_KEY = 'scalping.chartTf'
-const CHART_TIMEFRAMES = ['1m', '5m', '15m'] as const
+const CHART_TIMEFRAMES = ALL_CHART_INTERVALS
+const QUICK_CHART_TIMEFRAMES = ['1m', '5m', '15m', '1h', 'D'] as const
 
 // NSE/BSE = equity; NFO/BFO/MCX/CDS = derivatives (options + futures).
 type ScalpingExchange = 'NSE' | 'BSE' | 'NFO' | 'BFO' | 'MCX' | 'CDS'
@@ -342,7 +345,9 @@ export default function Scalping() {
   // and can also be toggled manually from the header or exited anytime.
   const [isMobileLandscape, setIsMobileLandscape] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-    return window.matchMedia('(max-height: 540px) and (orientation: landscape) and (max-width: 960px)').matches
+    return window.matchMedia(
+      '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+    ).matches
   })
   const [horizontalOverride, setHorizontalOverride] = useState<boolean | null>(null)
   const isHorizontalView = horizontalOverride ?? isMobileLandscape
@@ -553,13 +558,13 @@ export default function Scalping() {
     () =>
       instrument
         ? {
-          symbol: instrument.symbol,
-          exchange: instrument.exchange,
-          optionType: 'CE', // unused for non-options; kept for the shared leg shape
-          strike: 0,
-          lotsize: instrument.lotsize || 1,
-          tickSize: 0,
-        }
+            symbol: instrument.symbol,
+            exchange: instrument.exchange,
+            optionType: 'CE', // unused for non-options; kept for the shared leg shape
+            strike: 0,
+            lotsize: instrument.lotsize || 1,
+            tickSize: 0,
+          }
         : null,
     [instrument]
   )
@@ -613,6 +618,12 @@ export default function Scalping() {
     enabled: !!apiKey,
     refetchOnWindowFocus: true,
   })
+  const { data: fundsResp } = useQuery({
+    queryKey: ['scalping', 'funds', appMode],
+    queryFn: () => tradingApi.getFunds(apiKey ?? ''),
+    enabled: !!apiKey,
+    refetchOnWindowFocus: true,
+  })
   // The scalping list: instruments this terminal has traded (scopes the book to
   // the scalping strategy, since broker positions carry no strategy tag).
   const { data: trackedResp } = useQuery({
@@ -658,6 +669,7 @@ export default function Scalping() {
       queryClient.invalidateQueries({ queryKey: ['scalping', 'orders'] })
       queryClient.invalidateQueries({ queryKey: ['scalping', 'trades'] })
       queryClient.invalidateQueries({ queryKey: ['scalping', 'tracked'] })
+      queryClient.invalidateQueries({ queryKey: ['scalping', 'funds'] })
     }
     const since = Date.now() - lastRefreshRef.current
     if (since >= REFRESH_THROTTLE_MS) {
@@ -695,11 +707,29 @@ export default function Scalping() {
     if (optionsMode && underlyingSym && underlyingExch) add(underlyingSym, underlyingExch)
     if (ceLeg) add(ceLeg.symbol, ceLeg.exchange)
     if (peLeg) add(peLeg.symbol, peLeg.exchange)
+    if (isHorizontalView && optionsMode && foExchange) {
+      for (const row of chain) {
+        if (row.ce?.symbol) add(row.ce.symbol, foExchange)
+        if (row.pe?.symbol) add(row.pe.symbol, foExchange)
+      }
+    }
     if (singleLeg) add(singleLeg.symbol, singleLeg.exchange)
     for (const p of positions) add(p.symbol, p.exchange)
     for (const t of trades) add(t.symbol, t.exchange)
     return list
-  }, [optionsMode, underlyingSym, underlyingExch, ceLeg, peLeg, singleLeg, positions, trades])
+  }, [
+    optionsMode,
+    underlyingSym,
+    underlyingExch,
+    ceLeg,
+    peLeg,
+    isHorizontalView,
+    foExchange,
+    chain,
+    singleLeg,
+    positions,
+    trades,
+  ])
 
   const {
     data: marketData,
@@ -737,7 +767,7 @@ export default function Scalping() {
           }
           setMqMap(next)
         })
-        .catch(() => { })
+        .catch(() => {})
     }
     fetchMq()
     const id = window.setInterval(fetchMq, 30_000)
@@ -840,8 +870,57 @@ export default function Scalping() {
         notation: 'compact',
         maximumFractionDigits: 2,
       }),
+      fee: new Intl.NumberFormat('en-IN', {
+        style: 'currency',
+        currency,
+        maximumFractionDigits: 2,
+      }),
     }
   }, [user?.broker])
+
+  const availableCapital = useMemo(() => {
+    const raw = fundsResp?.data?.availablecash
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+  const usedMargin = useMemo(() => {
+    const raw = fundsResp?.data?.utiliseddebits
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+  const collateral = useMemo(() => {
+    const raw = fundsResp?.data?.collateral
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+
+  const sessionFeeSummary = useMemo(() => estimateTradesCharges(scopedTrades), [scopedTrades])
+  const nextOrderFee = useMemo(() => {
+    const refOrderValue = optionsMode ? (ceOrderValue ?? peOrderValue) : orderValue
+    return estimateOrderCharges({
+      orderValue: refOrderValue,
+      lots,
+      perOrderLots,
+      segment,
+      exchange: optionsMode || segment === 'FUTURES' ? foExchange : exchange,
+      product,
+      action: 'BUY',
+    })
+  }, [
+    optionsMode,
+    ceOrderValue,
+    peOrderValue,
+    orderValue,
+    lots,
+    perOrderLots,
+    segment,
+    foExchange,
+    exchange,
+    product,
+  ])
 
   // Set-SL dialog targets one (symbol, exchange, product) leg at a time. The
   // product is carried on the target so a per-row SL edits the correct MIS/NRML SL.
@@ -852,11 +931,11 @@ export default function Scalping() {
     : undefined
   const slDialogPos = slDialogTarget
     ? positions.find(
-      (p) =>
-        p.symbol === slDialogTarget.symbol &&
-        p.exchange === slDialogTarget.exchange &&
-        p.product === slDialogTarget.product
-    )
+        (p) =>
+          p.symbol === slDialogTarget.symbol &&
+          p.exchange === slDialogTarget.exchange &&
+          p.product === slDialogTarget.product
+      )
     : undefined
   const slDialogEntry = slDialogPos?.average_price ?? slDialogTick?.ltp ?? 0
   // A stop-loss is only meaningful for an actual open position — qty is 0 when
@@ -868,13 +947,13 @@ export default function Scalping() {
   const slDialogSide: ScalpingAction = slDialogPos && slDialogPos.quantity < 0 ? 'SELL' : 'BUY'
   const slDialogLeg: SelectedLeg | null = slDialogTarget
     ? {
-      symbol: slDialogTarget.symbol,
-      exchange: slDialogTarget.exchange,
-      optionType: slDialogTarget.optionType,
-      strike: 0,
-      lotsize: 0,
-      tickSize: 0,
-    }
+        symbol: slDialogTarget.symbol,
+        exchange: slDialogTarget.exchange,
+        optionType: slDialogTarget.optionType,
+        strike: 0,
+        lotsize: 0,
+        tickSize: 0,
+      }
     : null
   const slDialogExisting = slDialogTarget
     ? findLegSL(slMap, slDialogTarget.symbol, slDialogTarget.exchange, slDialogTarget.product)
@@ -930,7 +1009,7 @@ export default function Scalping() {
       .then((resp) => {
         if (resp.status === 'success') setPendingLimits(resp.data)
       })
-      .catch(() => { })
+      .catch(() => {})
   }, [])
 
   const doCancelLimit = useCallback(
@@ -1365,6 +1444,19 @@ export default function Scalping() {
       formatOrderValue={(n) => formatOrderValue.compact.format(n)}
       netQty={netQty}
       mtm={mtm}
+      availableCapital={availableCapital}
+      usedMargin={usedMargin}
+      collateral={collateral}
+      sessionFee={sessionFeeSummary.total}
+      sessionBrokerage={sessionFeeSummary.brokerage}
+      sessionStatutory={sessionFeeSummary.statutory}
+      sessionOrderCount={sessionFeeSummary.orderCount}
+      nextOrderFee={nextOrderFee}
+      formatFeeValue={(n) =>
+        n >= 1000
+          ? formatOrderValue.compact.format(n)
+          : formatOrderValue.fee.format(Math.round(n * 100) / 100)
+      }
       ceLeg={ceLeg}
       peLeg={peLeg}
       singleLeg={singleLeg}
@@ -1372,6 +1464,7 @@ export default function Scalping() {
       peTick={peTick}
       singleTick={singleTick}
       underlyingTick={underlyingTick}
+      getStrikeLtp={(sym) => getTick(sym, foExchange)?.ltp}
       underlyingSym={underlyingSym}
       underlyingExch={underlyingExch}
       chartTf={chartTf}
@@ -1527,8 +1620,9 @@ export default function Scalping() {
                     <button
                       type="button"
                       key={nm}
-                      className={`block w-full px-3 py-1.5 text-left font-mono text-sm hover:bg-muted ${nm === underlying ? 'bg-muted' : ''
-                        }`}
+                      className={`block w-full px-3 py-1.5 text-left font-mono text-sm hover:bg-muted ${
+                        nm === underlying ? 'bg-muted' : ''
+                      }`}
                       onMouseDown={(ev) => ev.preventDefault()}
                       onClick={() => {
                         setUnderlying(nm)
@@ -1698,23 +1792,36 @@ export default function Scalping() {
           <span className="text-sm font-medium">Charts</span>
         </label>
         {showCharts && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs text-muted-foreground">Timeframe</span>
             <div className="inline-flex items-center rounded-md border p-0.5">
-              {CHART_TIMEFRAMES.map((tf) => (
+              {QUICK_CHART_TIMEFRAMES.map((tf) => (
                 <button
                   type="button"
                   key={tf}
                   onClick={() => setChartTf(tf)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${chartTf === tf
+                  className={`rounded px-2 py-1 text-xs font-medium transition-colors ${
+                    chartTf === tf
                       ? 'bg-primary text-primary-foreground'
                       : 'text-muted-foreground hover:text-foreground'
-                    }`}
+                  }`}
                 >
-                  {tf}
+                  {formatIntervalLabel(tf)}
                 </button>
               ))}
             </div>
+            <Select value={chartTf} onValueChange={setChartTf}>
+              <SelectTrigger className="h-7 w-[92px] text-xs" aria-label="All chart timeframes">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CHART_TIMEFRAMES.map((tf) => (
+                  <SelectItem key={tf} value={tf}>
+                    {formatIntervalLabel(tf)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         )}
       </div>
@@ -1951,29 +2058,29 @@ export default function Scalping() {
               )}
               {optionsMode
                 ? (ceOrderValue !== null || peOrderValue !== null) && (
-                  <span
-                    title={`Approximate capital for this order at the live premium. CE ${formatOrderValue.fmt.format(ceOrderValue ?? 0)} · PE ${formatOrderValue.fmt.format(peOrderValue ?? 0)} — actual margin the broker blocks may differ.`}
-                  >
-                    Order Value:{' '}
-                    <span className="font-semibold">
-                      CE {formatOrderValue.compact.format(ceOrderValue ?? 0)}
+                    <span
+                      title={`Approximate capital for this order at the live premium. CE ${formatOrderValue.fmt.format(ceOrderValue ?? 0)} · PE ${formatOrderValue.fmt.format(peOrderValue ?? 0)} — actual margin the broker blocks may differ.`}
+                    >
+                      Order Value:{' '}
+                      <span className="font-semibold">
+                        CE {formatOrderValue.compact.format(ceOrderValue ?? 0)}
+                      </span>
+                      {' · '}
+                      <span className="font-semibold">
+                        PE {formatOrderValue.compact.format(peOrderValue ?? 0)}
+                      </span>
                     </span>
-                    {' · '}
-                    <span className="font-semibold">
-                      PE {formatOrderValue.compact.format(peOrderValue ?? 0)}
-                    </span>
-                  </span>
-                )
+                  )
                 : orderValue !== null && (
-                  <span
-                    title={`Approximate capital for this order at the live price (actual margin the broker blocks may differ). ${formatOrderValue.fmt.format(orderValue)}`}
-                  >
-                    Order Value:{' '}
-                    <span className="font-semibold">
-                      {formatOrderValue.compact.format(orderValue)}
+                    <span
+                      title={`Approximate capital for this order at the live price (actual margin the broker blocks may differ). ${formatOrderValue.fmt.format(orderValue)}`}
+                    >
+                      Order Value:{' '}
+                      <span className="font-semibold">
+                        {formatOrderValue.compact.format(orderValue)}
+                      </span>
                     </span>
-                  </span>
-                )}
+                  )}
               <span>
                 Net Qty: <span className="font-semibold">{netQty}</span>
               </span>
@@ -2333,7 +2440,7 @@ export default function Scalping() {
         onClear={
           slDialogExisting && slDialogTarget
             ? () =>
-              clearSL(slDialogTarget.symbol, slDialogTarget.exchange, slDialogExisting.product)
+                clearSL(slDialogTarget.symbol, slDialogTarget.exchange, slDialogExisting.product)
             : undefined
         }
       />

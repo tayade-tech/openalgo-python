@@ -23,6 +23,7 @@ import {
 } from 'lightweight-charts'
 import { X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { BarCountdownBadge } from '@/components/chart/BarCountdownBadge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -33,24 +34,16 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useMarketData } from '@/hooks/useMarketData'
+import { ALL_CHART_INTERVALS, formatIntervalLabel, istBucketStart } from '@/lib/chart/barTimer'
 import { useThemeStore } from '@/stores/themeStore'
 import { showToast } from '@/utils/toast'
 
-// Matches the IST shift baked into the backend candle times so live bars line
-// up with history bars on the time axis. 5h30m = 19800s.
-const IST_OFFSET = 19800
-
 const EXCHANGES = ['NSE', 'NFO', 'BFO', 'BSE', 'MCX', 'CDS', 'NSE_INDEX', 'BSE_INDEX']
 
-// Common timeframe switcher (OpenAlgo interval format). Bucket size in seconds
-// is a whole multiple of the 5h30m IST offset for each, so live ticks bucket in
-// exact alignment with the broker's bars (no phase correction needed).
-const TIMEFRAMES = [
-  { value: '1m', label: '1m' },
-  { value: '5m', label: '5m' },
-  { value: '15m', label: '15m' },
-]
-const INTERVAL_SEC: Record<string, number> = { '1m': 60, '5m': 300, '15m': 900 }
+const TIMEFRAMES = ALL_CHART_INTERVALS.map((tf) => ({
+  value: tf,
+  label: formatIntervalLabel(tf),
+}))
 
 interface SearchResult {
   symbol: string
@@ -131,8 +124,8 @@ export default function ChartTest() {
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-bold">Chart Test</h1>
         <p className="text-sm text-muted-foreground">
-          History (1m=1d, 5m=3d, 15m=9d) + live forming candle. The timeframe switches all charts
-          at once. Add multiple charts. Testing only.
+          History (1m to years) + live forming candle + bar timer. The timeframe switches all charts
+          at once.
         </p>
       </div>
 
@@ -189,22 +182,18 @@ export default function ChartTest() {
           )}
         </div>
 
-        <div className="inline-flex items-center rounded-md border p-0.5">
-          {TIMEFRAMES.map((tf) => (
-            <button
-              type="button"
-              key={tf.value}
-              onClick={() => setTimeframe(tf.value)}
-              className={`rounded px-3 py-1 text-sm font-medium transition-colors ${
-                timeframe === tf.value
-                  ? 'bg-primary text-primary-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {tf.label}
-            </button>
-          ))}
-        </div>
+        <Select value={timeframe} onValueChange={setTimeframe}>
+          <SelectTrigger className="w-[100px]" aria-label="Chart timeframe">
+            <SelectValue placeholder="Timeframe" />
+          </SelectTrigger>
+          <SelectContent>
+            {TIMEFRAMES.map((tf) => (
+              <SelectItem key={tf.value} value={tf.value}>
+                {tf.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
 
         {charts.length > 0 && (
           <Button variant="outline" size="sm" onClick={() => setCharts([])}>
@@ -255,7 +244,7 @@ function LiveChart({
   const candlesRef = useRef<Map<number, Candle>>(new Map())
   const currentBucketRef = useRef<number | null>(null)
   const tradingDateRef = useRef<string | null>(null)
-  const intervalSecRef = useRef<number>(INTERVAL_SEC[interval] ?? 60)
+  const intervalRef = useRef<string>(interval)
   const readyRef = useRef(false)
 
   const [note, setNote] = useState('loading...')
@@ -333,8 +322,11 @@ function LiveChart({
     // Reset the model for the new timeframe.
     candlesRef.current = new Map()
     currentBucketRef.current = null
-    intervalSecRef.current = INTERVAL_SEC[interval] ?? 60
+    intervalRef.current = interval
     readyRef.current = false
+    chart.applyOptions({
+      timeScale: { timeVisible: !['D', 'W', 'M', 'Q', 'Y'].includes(interval) },
+    })
     setNote('loading...')
 
     // Push the in-memory model to the chart. On reconcile we preserve the
@@ -377,7 +369,10 @@ function LiveChart({
           `/chart/test/api/history?symbol=${encodeURIComponent(symbol)}` +
           `&exchange=${encodeURIComponent(exchange)}&interval=${encodeURIComponent(interval)}` +
           `${date ? `&date=${encodeURIComponent(date)}` : ''}`
-        const res = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json' } })
+        const res = await fetch(url, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        })
         const d = await res.json()
         if (disposed || d.status !== 'success') return
         const fetched: Candle[] = d.candles || []
@@ -487,9 +482,10 @@ function LiveChart({
     if (!series || !readyRef.current || ltp == null || !Number.isFinite(ltp)) return
 
     const parsed = ts ? Date.parse(ts) : Number.NaN
-    const epochUtc = Number.isNaN(parsed) ? Math.floor(Date.now() / 1000) : Math.floor(parsed / 1000)
-    const sec = intervalSecRef.current
-    const bucket = Math.floor((epochUtc + IST_OFFSET) / sec) * sec
+    const epochUtc = Number.isNaN(parsed)
+      ? Math.floor(Date.now() / 1000)
+      : Math.floor(parsed / 1000)
+    const bucket = istBucketStart(epochUtc, intervalRef.current)
     const cur = currentBucketRef.current
 
     let bar: Candle
@@ -538,13 +534,22 @@ function LiveChart({
         <span
           className={`ml-auto font-semibold tabular-nums ${up ? 'text-green-500' : 'text-red-500'}`}
         >
-          {last != null ? last.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'}
+          {last != null
+            ? last.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+            : '-'}
         </span>
         <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onRemove} title="Remove">
           <X className="h-4 w-4" />
         </Button>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: 340 }} />
+      <div className="relative w-full" style={{ height: 340 }}>
+        <div ref={containerRef} className="h-full w-full" />
+        <BarCountdownBadge
+          interval={interval}
+          showInterval
+          className="absolute right-2 top-2 z-10"
+        />
+      </div>
     </div>
   )
 }

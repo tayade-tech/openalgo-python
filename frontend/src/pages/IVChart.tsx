@@ -9,6 +9,7 @@ import {
 import { Check, ChevronsUpDown } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { type IVChartData, ivChartApi } from '@/api/iv-chart'
+import { BarCountdownBadge } from '@/components/chart/BarCountdownBadge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -29,6 +30,7 @@ import {
 } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useSupportedExchanges } from '@/hooks/useSupportedExchanges'
+import { ALL_CHART_INTERVALS, mergeIntervalOptions } from '@/lib/chart/barTimer'
 import { useThemeStore } from '@/stores/themeStore'
 import { showToast } from '@/utils/toast'
 
@@ -311,18 +313,24 @@ export default function IVChart() {
       try {
         const res = await ivChartApi.getIntervals()
         if (res.status === 'success' && res.data) {
-          const all = [
+          const raw = [
             ...(res.data.seconds || []),
             ...(res.data.minutes || []),
             ...(res.data.hours || []),
+            ...(res.data.days || []),
+            ...(res.data.weeks || []),
+            ...(res.data.months || []),
+            ...(res.data.quarters || []),
+            ...(res.data.years || []),
           ]
-          setIntervals(all.length > 0 ? all : ['1m', '3m', '5m', '10m', '15m', '30m', '1h'])
-          if (all.length > 0 && !all.includes(selectedInterval)) {
+          const all = mergeIntervalOptions(raw)
+          setIntervals(all)
+          if (!all.includes(selectedInterval)) {
             setSelectedInterval(all.includes('5m') ? '5m' : all[0])
           }
         }
       } catch {
-        setIntervals(['1m', '3m', '5m', '10m', '15m', '30m', '1h'])
+        setIntervals([...ALL_CHART_INTERVALS])
       }
     }
     fetchIntervals()
@@ -624,11 +632,18 @@ export default function IVChart() {
                         {getLatestValue('CE', metric)}
                       </span>
                     </div>
-                    <div
-                      ref={refCallbacks[`${metric}-ce`]}
-                      className="relative w-full rounded-lg border border-border/50"
-                      style={{ height: CHART_HEIGHT }}
-                    />
+                    <div className="relative">
+                      <div
+                        ref={refCallbacks[`${metric}-ce`]}
+                        className="relative w-full rounded-lg border border-border/50"
+                        style={{ height: CHART_HEIGHT }}
+                      />
+                      <BarCountdownBadge
+                        interval={selectedInterval}
+                        showInterval
+                        className="absolute right-2 top-2 z-10"
+                      />
+                    </div>
                   </div>
                   {/* PE chart */}
                   <div>
@@ -640,11 +655,18 @@ export default function IVChart() {
                         {getLatestValue('PE', metric)}
                       </span>
                     </div>
-                    <div
-                      ref={refCallbacks[`${metric}-pe`]}
-                      className="relative w-full rounded-lg border border-border/50"
-                      style={{ height: CHART_HEIGHT }}
-                    />
+                    <div className="relative">
+                      <div
+                        ref={refCallbacks[`${metric}-pe`]}
+                        className="relative w-full rounded-lg border border-border/50"
+                        style={{ height: CHART_HEIGHT }}
+                      />
+                      <BarCountdownBadge
+                        interval={selectedInterval}
+                        showInterval
+                        className="absolute right-2 top-2 z-10"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
