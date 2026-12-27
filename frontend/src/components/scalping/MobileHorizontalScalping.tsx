@@ -1,7 +1,6 @@
-import { Maximize2, Minimize2, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { ChevronDown, ChevronUp, Maximize2, Minimize2, SlidersHorizontal, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { ScalpChart } from '@/components/scalping/ScalpChart'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -12,7 +11,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
 import { ALL_CHART_INTERVALS, formatIntervalLabel } from '@/lib/chart/barTimer'
 import { priceDecimals } from '@/lib/scalpingPrice'
 import type { TickView } from '@/lib/scalpingTick'
@@ -28,7 +26,15 @@ import type {
   SelectedLeg,
 } from '@/types/scalping'
 
+const DEFAULT_LANDSCAPE_CHAIN_WIDTH = 140
+const MIN_LANDSCAPE_CHAIN_WIDTH = 96
+const MAX_LANDSCAPE_CHAIN_WIDTH = 320
+const DEFAULT_PORTRAIT_CHAIN_HEIGHT = 116
+const MIN_PORTRAIT_CHAIN_HEIGHT = 64
+const MAX_PORTRAIT_CHAIN_HEIGHT = 340
+
 export type ChartLegChoice = 'UNDERLYING' | 'CE' | 'PE'
+export type PanelFocusMode = 'balanced' | 'chart' | 'chain'
 
 interface ViewportOrientation {
   isPortrait: boolean
@@ -176,9 +182,9 @@ export function MobileHorizontalScalping({
   armed,
   setArmed,
   onExit,
-  wsBadge,
-  isAuthenticated,
-  isFallbackMode,
+  wsBadge: _wsBadge,
+  isAuthenticated: _isAuthenticated,
+  isFallbackMode: _isFallbackMode,
   lastLatencyMs,
   appMode,
   isTogglingMode,
@@ -275,8 +281,21 @@ export function MobileHorizontalScalping({
 }: MobileHorizontalScalpingProps) {
   const [chartLeg, setChartLeg] = useState<ChartLegChoice>('UNDERLYING')
   const [topExpanded, setTopExpanded] = useState(false)
+  const [chainExpandedPortrait, setChainExpandedPortrait] = useState(true)
+  const [panelFocus, setPanelFocus] = useState<PanelFocusMode>('balanced')
+  const [landscapeChainWidth, setLandscapeChainWidth] = useState<number | null>(null)
+  const [portraitChainHeight, setPortraitChainHeight] = useState<number | null>(null)
+  const landscapeChainWrapRef = useRef<HTMLDivElement | null>(null)
+  const portraitChainWrapRef = useRef<HTMLDivElement | null>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const [{ isPortrait, isMobileViewport }, setOrientation] =
     useState<ViewportOrientation>(readViewportOrientation)
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+    }
+  }, [])
 
   // Listen to screen orientation and viewport changes automatically
   useEffect(() => {
@@ -363,212 +382,332 @@ export function MobileHorizontalScalping({
 
   const isPortraitLayout = isPortrait && isMobileViewport
 
-  const rightActionButtonBase = isPortraitLayout
-    ? 'h-14 w-full flex-col justify-center gap-0.5 whitespace-normal rounded-xl px-1.5 py-1.5'
+  const toggleChartExpand = () => {
+    setPanelFocus((prev) => (prev === 'chart' ? 'balanced' : 'chart'))
+  }
+
+  const toggleChainExpand = () => {
+    setChainExpandedPortrait(true)
+    setPanelFocus((prev) => (prev === 'chain' ? 'balanced' : 'chain'))
+  }
+
+  const startPanelResize = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault()
+    dragCleanupRef.current?.()
+
+    const portrait = isPortraitLayout
+    const startCoord = portrait ? e.clientY : e.clientX
+    const measuredSize = portrait
+      ? portraitChainWrapRef.current?.getBoundingClientRect().height
+      : landscapeChainWrapRef.current?.getBoundingClientRect().width
+    const fallbackSize = portrait ? DEFAULT_PORTRAIT_CHAIN_HEIGHT : DEFAULT_LANDSCAPE_CHAIN_WIDTH
+    const startSize =
+      (portrait ? portraitChainHeight : landscapeChainWidth) ??
+      (measuredSize && measuredSize > 0 ? measuredSize : fallbackSize)
+
+    setPanelFocus('balanced')
+    if (portrait) setChainExpandedPortrait(true)
+
+    const onMove = (ev: PointerEvent) => {
+      const delta = portrait ? startCoord - ev.clientY : ev.clientX - startCoord
+      if (portrait) {
+        setPortraitChainHeight(
+          Math.max(
+            MIN_PORTRAIT_CHAIN_HEIGHT,
+            Math.min(MAX_PORTRAIT_CHAIN_HEIGHT, startSize + delta)
+          )
+        )
+      } else {
+        setLandscapeChainWidth(
+          Math.max(
+            MIN_LANDSCAPE_CHAIN_WIDTH,
+            Math.min(MAX_LANDSCAPE_CHAIN_WIDTH, startSize + delta)
+          )
+        )
+      }
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
+      dragCleanupRef.current = null
+    }
+
+    dragCleanupRef.current = cleanup
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
+  }
+
+  const resetPanelSizes = () => {
+    setPanelFocus('balanced')
+    setLandscapeChainWidth(null)
+    setPortraitChainHeight(null)
+  }
+
+  const actionButtonBase = isPortraitLayout
+    ? 'h-14 w-full flex-1 flex-col justify-center gap-0.5 whitespace-normal rounded-xl px-1 py-1'
     : 'h-auto min-h-0 w-full flex-1 flex-col justify-center gap-0.5 whitespace-normal rounded-xl px-1.5 py-1'
 
-  const buyButtonClass = `${rightActionButtonBase} bg-green-600 text-white hover:bg-green-700`
+  const buyButtonClass = `${actionButtonBase} bg-green-600 text-white hover:bg-green-700`
 
-  const closeAllButtonClass = `${rightActionButtonBase} border-red-500/60 bg-red-500/10 text-xs font-semibold leading-tight text-red-500 hover:bg-red-600 hover:text-white dark:text-red-400 sm:text-sm`
-
-  const topActionSlotClass = isPortraitLayout ? 'h-9 w-full' : 'h-7 w-full shrink-0 sm:h-8'
+  const closeAllButtonClass = `${actionButtonBase} border-red-500/60 bg-red-500/10 text-[11px] font-semibold leading-tight text-red-500 hover:bg-red-600 hover:text-white dark:text-red-400 sm:text-xs`
 
   const modeToggleControl = (
-    <div
-      className={`${topActionSlotClass} flex items-center justify-center gap-1 rounded-xl border px-1 text-[10px] font-medium ${
+    <button
+      type="button"
+      role="switch"
+      aria-checked={appMode === 'analyzer'}
+      data-state={appMode === 'analyzer' ? 'checked' : 'unchecked'}
+      onClick={() => onToggleAppMode()}
+      disabled={isTogglingMode}
+      aria-label="Toggle Live or Analyze mode"
+      data-testid="live-analyze-toggle"
+      title={
         appMode === 'analyzer'
-          ? 'border-purple-500/40 bg-purple-500/15 text-purple-400'
-          : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+          ? 'Analyze (Sandbox) mode — tap to switch to Live'
+          : 'Live mode — tap to switch to Analyze'
+      }
+      className={`flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[10px] font-semibold transition-colors ${
+        appMode === 'analyzer'
+          ? 'border-purple-500/50 bg-purple-500/15 text-purple-400 hover:bg-purple-500/25'
+          : 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20'
       }`}
     >
       <span
-        className={appMode === 'live' ? 'font-semibold text-emerald-500' : 'text-muted-foreground'}
-      >
-        Live
-      </span>
-      <Switch
-        checked={appMode === 'analyzer'}
-        onCheckedChange={() => onToggleAppMode()}
-        disabled={isTogglingMode}
-        aria-label="Toggle Live or Analyze mode"
-        data-testid="live-analyze-toggle"
-        className="scale-75 sm:scale-90"
+        className={`h-1.5 w-1.5 rounded-full ${
+          appMode === 'analyzer' ? 'bg-purple-400' : 'bg-emerald-500'
+        }`}
       />
-      <span
-        className={
-          appMode === 'analyzer' ? 'font-semibold text-purple-400' : 'text-muted-foreground'
-        }
-      >
-        Analyze
-      </span>
-    </div>
+      <span>{appMode === 'analyzer' ? 'Analyze' : 'Live'}</span>
+    </button>
   )
+
+  const showChainBodyPortrait = chainExpandedPortrait && panelFocus !== 'chart'
 
   const optionChainPanel = optionsMode ? (
     <div
+      ref={portraitChainWrapRef}
       data-testid="mobile-horizontal-option-chain"
+      style={
+        isPortraitLayout &&
+        showChainBodyPortrait &&
+        panelFocus === 'balanced' &&
+        portraitChainHeight != null
+          ? { height: portraitChainHeight }
+          : undefined
+      }
       className={
         isPortraitLayout
-          ? 'flex max-h-40 min-h-0 flex-1 flex-col overflow-hidden rounded-xl border bg-card'
+          ? `flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card ${
+              !showChainBodyPortrait
+                ? 'h-6 shrink-0'
+                : panelFocus === 'chain'
+                  ? 'flex-[2] min-h-[140px]'
+                  : portraitChainHeight != null
+                    ? 'shrink-0'
+                    : 'h-[116px] shrink-0'
+            }`
           : 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border bg-card'
       }
     >
-      <div className="grid shrink-0 grid-cols-3 border-b bg-muted/60 px-1 py-0.5 text-center font-mono text-[9px] font-semibold text-muted-foreground">
-        <span>CE</span>
-        <span>Strike</span>
-        <span>PE</span>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-border/60 font-mono text-[10px] leading-tight">
-        {chain.length === 0 ? (
-          <div className="px-2 py-3 text-center text-[10px] text-muted-foreground">No strikes</div>
-        ) : (
-          chain.map((r) => {
-            const strikeStr = String(r.strike)
-            const ceSelected = strikeStr === ceStrike
-            const peSelected = strikeStr === peStrike
-            const isAtm = r.ce.label === 'ATM' || r.pe.label === 'ATM'
-            const ceRowLtp =
-              (ceSelected ? ceTick?.ltp : undefined) ?? getStrikeLtp?.(r.ce.symbol) ?? r.ce.ltp
-            const peRowLtp =
-              (peSelected ? peTick?.ltp : undefined) ?? getStrikeLtp?.(r.pe.symbol) ?? r.pe.ltp
-
-            return (
-              <div
-                key={`mh-oc-${strikeStr}`}
-                className={`grid grid-cols-3 items-center gap-0.5 px-0.5 py-0.5 ${
-                  isAtm ? 'bg-amber-500/10' : ''
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setCeStrike(strikeStr)}
-                  title={`Select CE ${strikeStr}`}
-                  className={`rounded px-0.5 py-0.5 text-left text-[9.5px] tabular-nums transition-colors sm:text-[10px] ${
-                    ceSelected
-                      ? 'bg-emerald-600 font-semibold text-white'
-                      : 'text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400'
-                  }`}
-                >
-                  {ceRowLtp != null ? ceRowLtp.toFixed(ceDecimals) : r.ce.label || 'CE'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCeStrike(strikeStr)
-                    setPeStrike(strikeStr)
-                  }}
-                  title={`Select CE & PE ${strikeStr}`}
-                  className={`rounded px-0.5 py-0.5 text-center text-[9.5px] font-semibold tabular-nums transition-colors sm:text-[10px] ${
-                    ceSelected && peSelected
-                      ? 'bg-primary text-primary-foreground'
-                      : isAtm
-                        ? 'text-amber-500 hover:bg-muted'
-                        : 'text-foreground hover:bg-muted'
-                  }`}
-                >
-                  {strikeStr}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPeStrike(strikeStr)}
-                  title={`Select PE ${strikeStr}`}
-                  className={`rounded px-0.5 py-0.5 text-right text-[9.5px] tabular-nums transition-colors sm:text-[10px] ${
-                    peSelected
-                      ? 'bg-emerald-600 font-semibold text-white'
-                      : 'text-red-500 hover:bg-red-500/15 dark:text-red-400'
-                  }`}
-                >
-                  {peRowLtp != null ? peRowLtp.toFixed(peDecimals) : r.pe.label || 'PE'}
-                </button>
-              </div>
-            )
-          })
+      <div className="flex shrink-0 items-center gap-0.5 border-b bg-muted/60 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted-foreground">
+        <div className="grid flex-1 grid-cols-3 text-center">
+          <span>CE</span>
+          <span>Strike</span>
+          <span>PE</span>
+        </div>
+        <button
+          type="button"
+          onClick={toggleChainExpand}
+          data-testid="expand-option-chain-btn"
+          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+          aria-label={panelFocus === 'chain' ? 'Restore option chain size' : 'Expand option chain'}
+          title={panelFocus === 'chain' ? 'Restore option chain size' : 'Expand option chain'}
+        >
+          {panelFocus === 'chain' ? (
+            <Minimize2 className="h-3 w-3" />
+          ) : (
+            <Maximize2 className="h-3 w-3" />
+          )}
+        </button>
+        {isPortraitLayout && (
+          <button
+            type="button"
+            onClick={() => {
+              if (!showChainBodyPortrait) {
+                setChainExpandedPortrait(true)
+                if (panelFocus === 'chart') setPanelFocus('balanced')
+              } else {
+                setChainExpandedPortrait(false)
+              }
+            }}
+            className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            aria-label={showChainBodyPortrait ? 'Minimize option chain' : 'Show option chain'}
+            title={showChainBodyPortrait ? 'Minimize Option Chain' : 'Show Option Chain'}
+          >
+            {showChainBodyPortrait ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronUp className="h-3 w-3" />
+            )}
+          </button>
         )}
       </div>
+      {(!isPortraitLayout || showChainBodyPortrait) && (
+        <div className="min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto font-mono text-[10px] leading-tight">
+          {chain.length === 0 ? (
+            <div className="px-2 py-3 text-center text-[10px] text-muted-foreground">
+              No strikes
+            </div>
+          ) : (
+            chain.map((r) => {
+              const strikeStr = String(r.strike)
+              const ceSelected = strikeStr === ceStrike
+              const peSelected = strikeStr === peStrike
+              const isAtm = r.ce.label === 'ATM' || r.pe.label === 'ATM'
+              const ceRowLtp =
+                (ceSelected ? ceTick?.ltp : undefined) ?? getStrikeLtp?.(r.ce.symbol) ?? r.ce.ltp
+              const peRowLtp =
+                (peSelected ? peTick?.ltp : undefined) ?? getStrikeLtp?.(r.pe.symbol) ?? r.pe.ltp
+
+              return (
+                <div
+                  key={`mh-oc-${strikeStr}`}
+                  className={`grid grid-cols-3 items-center gap-0.5 px-1 py-0.5 ${
+                    isAtm ? 'bg-amber-500/10' : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setCeStrike(strikeStr)}
+                    title={`Select CE ${strikeStr}`}
+                    className={`rounded px-0.5 py-0.5 text-left text-[9.5px] tabular-nums transition-colors sm:text-[10px] ${
+                      ceSelected
+                        ? 'bg-emerald-600 font-semibold text-white'
+                        : 'text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400'
+                    }`}
+                  >
+                    {ceRowLtp != null ? ceRowLtp.toFixed(ceDecimals) : r.ce.label || 'CE'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCeStrike(strikeStr)
+                      setPeStrike(strikeStr)
+                    }}
+                    title={`Select CE & PE ${strikeStr}`}
+                    className={`rounded px-0.5 py-0.5 text-center text-[9.5px] font-semibold tabular-nums transition-colors sm:text-[10px] ${
+                      ceSelected && peSelected
+                        ? 'bg-primary text-primary-foreground'
+                        : isAtm
+                          ? 'text-amber-500 hover:bg-muted'
+                          : 'text-foreground hover:bg-muted'
+                    }`}
+                  >
+                    {strikeStr}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPeStrike(strikeStr)}
+                    title={`Select PE ${strikeStr}`}
+                    className={`rounded px-0.5 py-0.5 text-right text-[9.5px] tabular-nums transition-colors sm:text-[10px] ${
+                      peSelected
+                        ? 'bg-emerald-600 font-semibold text-white'
+                        : 'text-red-500 hover:bg-red-500/15 dark:text-red-400'
+                    }`}
+                  >
+                    {peRowLtp != null ? peRowLtp.toFixed(peDecimals) : r.pe.label || 'PE'}
+                  </button>
+                </div>
+              )
+            })
+          )}
+        </div>
+      )}
     </div>
   ) : (
     <div
       data-testid="mobile-horizontal-option-chain"
-      className="flex min-h-0 flex-1 flex-col justify-center gap-1 rounded-xl border bg-card p-2 text-center font-mono text-[10px]"
+      className={
+        isPortraitLayout
+          ? 'flex shrink-0 items-center justify-between rounded-xl border bg-card px-2.5 py-1 font-mono text-[10px]'
+          : 'flex min-h-0 flex-1 flex-col justify-center gap-1 rounded-xl border bg-card p-2 text-center font-mono text-[10px]'
+      }
     >
       <span className="truncate font-semibold">{singleLeg?.symbol ?? '—'}</span>
-      <span className="text-xs font-bold tabular-nums text-emerald-500">LTP {singleLtpLabel}</span>
+      <span className="text-xs font-bold text-emerald-500 tabular-nums">LTP {singleLtpLabel}</span>
     </div>
   )
 
-  const callActionColumn = (
-    <div
-      className={
-        isPortraitLayout
-          ? 'flex flex-col justify-between gap-1.5'
-          : 'flex min-h-0 w-[148px] shrink-0 flex-col justify-between gap-1 sm:w-[168px]'
-      }
+  const closeAllButton = (
+    <Button
+      variant="outline"
+      onClick={onCloseAll}
+      className={closeAllButtonClass}
+      title="Closes only the scalping strategy's positions (freeze-safe)"
     >
-      {modeToggleControl}
-      {optionChainPanel}
-    </div>
+      <span>Close All</span> <span>Positions</span>
+    </Button>
   )
 
-  const putActionColumn = (
-    <div
-      className={
-        isPortraitLayout
-          ? 'flex flex-col justify-between gap-1.5'
-          : 'flex min-h-0 w-[114px] shrink-0 flex-col justify-between gap-1 sm:w-[126px]'
-      }
+  const buyActions = isSingle ? (
+    <Button
+      className={buyButtonClass}
+      disabled={!singleLeg}
+      onClick={() => onSubmitOrder(singleLeg, 'BUY')}
     >
+      <span className="text-xs font-semibold leading-tight">Buy</span>
+      <span className="max-w-full truncate font-mono text-[9.5px] leading-tight text-white/85">
+        {singleLeg?.symbol ?? '—'}
+      </span>
+      <span className="font-mono text-xs font-bold leading-tight text-white tabular-nums">
+        @ {singleLtpLabel}
+      </span>
+    </Button>
+  ) : (
+    <>
       <Button
-        variant="outline"
-        onClick={onCloseAll}
-        className={closeAllButtonClass}
-        title="Closes only the scalping strategy's positions (freeze-safe)"
+        className={buyButtonClass}
+        disabled={!ceLeg}
+        onClick={() => onSubmitOrder(ceLeg, 'BUY')}
       >
-        <span>Close All</span> <span>Positions</span>
+        <span className="text-xs font-semibold leading-tight sm:text-sm">Buy Call</span>
+        <span className="font-mono text-[9.5px] font-medium leading-tight text-white/90">
+          {ceStrikeLabel}
+        </span>{' '}
+        <span className="font-mono text-xs font-bold leading-tight text-white tabular-nums sm:text-[13px]">
+          @ {ceLtpLabel}
+        </span>
       </Button>
-      {isSingle ? (
-        <Button
-          className={buyButtonClass}
-          disabled={!singleLeg}
-          onClick={() => onSubmitOrder(singleLeg, 'BUY')}
-        >
-          <span className="text-xs font-semibold leading-tight sm:text-sm">Buy</span>
-          <span className="max-w-full truncate font-mono text-[10px] leading-tight text-white/85">
-            {singleLeg?.symbol ?? '—'}
-          </span>
-          <span className="font-mono text-xs font-bold leading-tight tabular-nums text-white sm:text-[13px]">
-            @ {singleLtpLabel}
-          </span>
-        </Button>
-      ) : (
-        <>
-          <Button
-            className={buyButtonClass}
-            disabled={!ceLeg}
-            onClick={() => onSubmitOrder(ceLeg, 'BUY')}
-          >
-            <span className="text-xs font-semibold leading-tight sm:text-sm">Buy Call</span>
-            <span className="font-mono text-[10px] font-medium leading-tight text-white/90">
-              {ceStrikeLabel}
-            </span>{' '}
-            <span className="font-mono text-xs font-bold leading-tight tabular-nums text-white sm:text-[13px]">
-              @ {ceLtpLabel}
-            </span>
-          </Button>
-          <Button
-            className={buyButtonClass}
-            disabled={!peLeg}
-            onClick={() => onSubmitOrder(peLeg, 'BUY')}
-          >
-            <span className="text-xs font-semibold leading-tight sm:text-sm">Buy Put</span>
-            <span className="font-mono text-[10px] font-medium leading-tight text-white/90">
-              {peStrikeLabel}
-            </span>{' '}
-            <span className="font-mono text-xs font-bold leading-tight tabular-nums text-white sm:text-[13px]">
-              @ {peLtpLabel}
-            </span>
-          </Button>
-        </>
-      )}
+      <Button
+        className={buyButtonClass}
+        disabled={!peLeg}
+        onClick={() => onSubmitOrder(peLeg, 'BUY')}
+      >
+        <span className="text-xs font-semibold leading-tight sm:text-sm">Buy Put</span>
+        <span className="font-mono text-[9.5px] font-medium leading-tight text-white/90">
+          {peStrikeLabel}
+        </span>{' '}
+        <span className="font-mono text-xs font-bold leading-tight text-white tabular-nums sm:text-[13px]">
+          @ {peLtpLabel}
+        </span>
+      </Button>
+    </>
+  )
+
+  const actionDock = (
+    <div
+      data-testid="mobile-action-dock"
+      className={
+        isPortraitLayout
+          ? `grid shrink-0 gap-1.5 ${isSingle ? 'grid-cols-2' : 'grid-cols-3'}`
+          : 'flex min-h-0 w-[104px] shrink-0 flex-col justify-between gap-1 sm:w-[116px]'
+      }
+    >
+      {closeAllButton}
+      {buyActions}
     </div>
   )
 
@@ -577,8 +716,12 @@ export function MobileHorizontalScalping({
       data-testid="mobile-horizontal-graph-panel"
       className={
         isPortraitLayout
-          ? 'flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-xl border bg-card'
-          : 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border bg-card'
+          ? `flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card ${
+              panelFocus === 'chain' ? 'min-h-[120px] flex-1' : 'min-h-[200px] flex-[3]'
+            }`
+          : `flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card ${
+              panelFocus === 'chain' ? 'flex-1 min-w-[140px]' : 'flex-1'
+            }`
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-1 border-b px-2 py-0.5">
@@ -615,6 +758,20 @@ export function MobileHorizontalScalping({
             </span>
           )}
         </div>
+        <button
+          type="button"
+          onClick={toggleChartExpand}
+          data-testid="expand-chart-btn"
+          className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+          aria-label={panelFocus === 'chart' ? 'Restore chart size' : 'Expand chart'}
+          title={panelFocus === 'chart' ? 'Restore chart size' : 'Expand chart'}
+        >
+          {panelFocus === 'chart' ? (
+            <Minimize2 className="h-3.5 w-3.5" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5" />
+          )}
+        </button>
       </div>
 
       <div className="relative min-h-0 flex-1">
@@ -628,505 +785,712 @@ export function MobileHorizontalScalping({
     </div>
   )
 
+  const handleResizerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const step = 16
+    if (isPortraitLayout) {
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setPanelFocus('balanced')
+        setChainExpandedPortrait(true)
+        setPortraitChainHeight((h) =>
+          Math.min(MAX_PORTRAIT_CHAIN_HEIGHT, (h ?? DEFAULT_PORTRAIT_CHAIN_HEIGHT) + step)
+        )
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setPanelFocus('balanced')
+        setPortraitChainHeight((h) =>
+          Math.max(MIN_PORTRAIT_CHAIN_HEIGHT, (h ?? DEFAULT_PORTRAIT_CHAIN_HEIGHT) - step)
+        )
+      }
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      setPanelFocus('balanced')
+      setLandscapeChainWidth((w) =>
+        Math.min(MAX_LANDSCAPE_CHAIN_WIDTH, (w ?? DEFAULT_LANDSCAPE_CHAIN_WIDTH) + step)
+      )
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      setPanelFocus('balanced')
+      setLandscapeChainWidth((w) =>
+        Math.max(MIN_LANDSCAPE_CHAIN_WIDTH, (w ?? DEFAULT_LANDSCAPE_CHAIN_WIDTH) - step)
+      )
+    }
+  }
+
+  const panelResizer = (
+    <button
+      type="button"
+      aria-label="Resize chart and option chain"
+      data-testid="mobile-panel-resizer"
+      onPointerDown={startPanelResize}
+      onDoubleClick={resetPanelSizes}
+      onKeyDown={handleResizerKeyDown}
+      title="Drag to resize Chart & Option Chain (double-tap to reset)"
+      className={
+        isPortraitLayout
+          ? 'flex h-2 w-full shrink-0 cursor-row-resize touch-none items-center justify-center bg-transparent p-0'
+          : 'flex h-full w-2 shrink-0 cursor-col-resize touch-none items-center justify-center bg-transparent p-0'
+      }
+    >
+      <span
+        className={
+          isPortraitLayout
+            ? 'h-1 w-10 rounded-full bg-border transition-colors hover:bg-primary/60'
+            : 'h-10 w-1 rounded-full bg-border transition-colors hover:bg-primary/60'
+        }
+      />
+    </button>
+  )
+
   return (
     <div
       data-testid="mobile-horizontal-scalping"
       data-orientation={isPortraitLayout ? 'portrait' : 'landscape'}
-      className={`fixed inset-0 z-50 bg-background ${
-        isPortraitLayout
-          ? 'h-dvh w-full overflow-x-hidden overflow-y-auto'
-          : 'h-dvh w-screen overflow-hidden'
-      }`}
+      className="fixed inset-0 z-50 h-dvh w-full overflow-hidden bg-background"
     >
-      {/* Primary cockpit container — strictly bounded inside viewport in landscape with zero page scrollbars */}
-      <div
-        className={`flex min-w-0 flex-col ${
-          isPortraitLayout ? 'min-h-dvh gap-2 p-2' : 'h-full w-full gap-1 overflow-hidden p-1.5'
-        }`}
-      >
-        {/* Row 1: Consolidated Upper Section (Instrument selectors + Lots + ProductType + OrderType + SL + Target + Collapse/Exit) */}
-        <div className="flex shrink-0 items-start gap-1">
-          <div className="flex min-w-0 flex-1 flex-wrap items-end gap-x-1.5 gap-y-0.5 rounded-xl border bg-card px-1.5 py-0.5">
-            {/* Collapse & 1-Click controls */}
-            <div className="flex shrink-0 items-center gap-1 border-r pr-1.5">
+      {/* Primary cockpit container — strictly bounded inside viewport in both orientations with zero page scrollbars */}
+      <div className="flex h-full w-full min-w-0 flex-col gap-1 overflow-hidden p-1.5">
+        {/* Row 1: Ultra-slim single-row top bar — Instrument summary, quick Qty/Lots, 1-Click, Live/Analyze, TF, Settings drawer & Exit */}
+        <div
+          data-testid="mobile-horizontal-topbar"
+          className="flex shrink-0 flex-col gap-1 rounded-xl border bg-card px-1.5 py-1"
+        >
+          <div
+            className={`flex items-center justify-between gap-1 ${
+              isPortraitLayout ? 'flex-nowrap' : 'flex-wrap'
+            }`}
+          >
+            <div
+              className={`flex min-w-0 items-center gap-1 ${
+                isPortraitLayout ? 'flex-nowrap' : 'flex-wrap'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setTopExpanded((v) => !v)}
-                className="flex h-7 w-7 items-center justify-center rounded-md border bg-background text-muted-foreground hover:text-foreground"
+                className={`flex h-6 shrink-0 items-center gap-1 rounded-md border px-1 text-[10px] font-medium transition-colors ${
+                  topExpanded
+                    ? 'border-primary bg-primary/10 text-primary'
+                    : 'bg-background text-foreground hover:bg-muted'
+                }`}
                 title={topExpanded ? 'Collapse selectors' : 'Expand selectors'}
                 aria-label={topExpanded ? 'Collapse selectors' : 'Expand selectors'}
               >
-                {topExpanded ? (
-                  <Minimize2 className="h-3.5 w-3.5" />
-                ) : (
-                  <Maximize2 className="h-3.5 w-3.5" />
-                )}
+                <SlidersHorizontal className="h-3 w-3 shrink-0" />
+                <span className="max-w-[68px] truncate font-mono font-semibold lg:max-w-[110px]">
+                  {optionsMode ? (
+                    <>
+                      {underlying || '—'}
+                      {expiry && <span className="hidden lg:inline"> {expiry}</span>}
+                    </>
+                  ) : (
+                    singleLeg?.symbol || '—'
+                  )}
+                </span>
               </button>
+
+              {/* Quick Lot / Share stepper always reachable with 1 tap */}
+              <div
+                className="flex h-6 shrink-0 items-center rounded-md border bg-background px-0.5 font-mono text-[10px]"
+                title={segment === 'EQUITY' ? 'Quick Shares' : 'Quick Lots'}
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    segment === 'EQUITY'
+                      ? setEquityShares((q) => Math.max(1, q - 1))
+                      : setLots((n) => Math.max(1, n - 1))
+                  }
+                  aria-label="Decrease quantity"
+                  className="flex h-5 w-4 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  −
+                </button>
+                <span className="min-w-[18px] px-0.5 text-center font-semibold tabular-nums">
+                  {segment === 'EQUITY' ? equityShares : `${lots}L`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    segment === 'EQUITY'
+                      ? setEquityShares((q) => q + 1)
+                      : setLots((n) => Math.min(maxLots, n + 1))
+                  }
+                  aria-label="Increase quantity"
+                  className="flex h-5 w-4 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  +
+                </button>
+              </div>
+
               <label
-                className="flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium whitespace-nowrap"
+                className="flex h-6 shrink-0 cursor-pointer items-center gap-0.5 rounded-md border bg-background px-1 text-[10px] font-medium whitespace-nowrap"
                 title="One-Click trading (skip confirmation)"
               >
-                <Checkbox checked={armed} onCheckedChange={(v) => setArmed(v === true)} />
+                <Checkbox
+                  checked={armed}
+                  onCheckedChange={(v) => setArmed(v === true)}
+                  className="h-3 w-3"
+                />
                 <span className={armed ? 'font-semibold text-red-500' : 'text-muted-foreground'}>
                   1-Click
                 </span>
               </label>
+
+              {modeToggleControl}
+
+              {/* Horizontal-mode inline CE/PE strike dropdowns + SL & Target controls right beside Live/Analyze */}
+              {!isPortraitLayout && (
+                <>
+                  {optionsMode &&
+                    (
+                      [
+                        {
+                          testId: 'mobile-inline-ce-strike',
+                          ariaLabel: 'Inline CE strike',
+                          prefix: 'CE',
+                          value: ceStrike,
+                          onChange: setCeStrike,
+                          getLabel: (r: OptionChainRow) => r.ce.label,
+                        },
+                        {
+                          testId: 'mobile-inline-pe-strike',
+                          ariaLabel: 'Inline PE strike',
+                          prefix: 'PE',
+                          value: peStrike,
+                          onChange: setPeStrike,
+                          getLabel: (r: OptionChainRow) => r.pe.label,
+                        },
+                      ] as const
+                    ).map((strikeCfg) => (
+                      <Select
+                        key={strikeCfg.testId}
+                        value={strikeCfg.value}
+                        onValueChange={strikeCfg.onChange}
+                        disabled={chain.length === 0}
+                      >
+                        <SelectTrigger
+                          data-testid={strikeCfg.testId}
+                          aria-label={strikeCfg.ariaLabel}
+                          className="h-6 w-fit max-w-[74px] min-w-[54px] shrink-0 gap-0.5 px-1 font-mono text-[9.5px] font-semibold [&>svg]:size-3"
+                        >
+                          <span className="truncate">
+                            {strikeCfg.prefix} {strikeCfg.value || '—'}
+                          </span>
+                        </SelectTrigger>
+                        <SelectContent className="z-[60] max-h-64">
+                          {chain.map((r) => {
+                            const lbl = strikeCfg.getLabel(r)
+                            return (
+                              <SelectItem
+                                key={`${strikeCfg.testId}-${r.strike}`}
+                                value={String(r.strike)}
+                              >
+                                {r.strike} {lbl ? `(${lbl})` : ''}
+                              </SelectItem>
+                            )
+                          })}
+                        </SelectContent>
+                      </Select>
+                    ))}
+
+                  {(
+                    [
+                      {
+                        testId: 'mobile-inline-sl',
+                        label: 'SL',
+                        title: 'Auto stop-loss on every entry',
+                        enabled: predefSlOn,
+                        setEnabled: setPredefSlOn,
+                        value: predefSlValue,
+                        setValue: setPredefSlValue,
+                        unit: predefSlUnit,
+                        setUnit: setPredefSlUnit,
+                      },
+                      {
+                        testId: 'mobile-inline-target',
+                        label: 'TP',
+                        title: 'Auto target on every entry',
+                        enabled: predefTgtOn,
+                        setEnabled: setPredefTgtOn,
+                        value: predefTgtValue,
+                        setValue: setPredefTgtValue,
+                        unit: predefTgtUnit,
+                        setUnit: setPredefTgtUnit,
+                      },
+                    ] as const
+                  ).map((riskCfg) => (
+                    <div
+                      key={riskCfg.testId}
+                      data-testid={riskCfg.testId}
+                      title={riskCfg.title}
+                      className="flex h-6 shrink-0 items-center gap-0.5 rounded-md border bg-background px-1 text-[9.5px]"
+                    >
+                      <Checkbox
+                        checked={riskCfg.enabled}
+                        onCheckedChange={(v) => riskCfg.setEnabled(v === true)}
+                        aria-label={`Enable inline ${riskCfg.label}`}
+                        className="h-3 w-3"
+                      />
+                      <span className="font-medium text-muted-foreground">{riskCfg.label}</span>
+                      <Input
+                        type="number"
+                        inputMode="decimal"
+                        value={riskCfg.value}
+                        onChange={(e) => {
+                          const next = e.target.value
+                          riskCfg.setValue(next)
+                          if (next && !riskCfg.enabled) riskCfg.setEnabled(true)
+                        }}
+                        aria-label={`Inline ${riskCfg.label} value`}
+                        placeholder="0"
+                        className="h-5 w-7 border-0 bg-transparent px-0 text-center font-mono text-[9.5px] shadow-none focus-visible:ring-0"
+                      />
+                      <Select
+                        value={riskCfg.unit}
+                        onValueChange={(v) => riskCfg.setUnit(v as 'PTS' | 'PCT')}
+                      >
+                        <SelectTrigger
+                          aria-label={`Inline ${riskCfg.label} unit`}
+                          className="h-5 w-fit min-w-[28px] gap-0.5 border-0 bg-muted/60 px-1 text-[9.5px] [&>svg]:size-2.5"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="z-[60]">
+                          <SelectItem value="PTS">Pt</SelectItem>
+                          <SelectItem value="PCT">%</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
 
-            {topExpanded ? (
-              <>
+            <div className="flex shrink-0 items-center gap-1">
+              <Select value={chartTf} onValueChange={setChartTf}>
+                <SelectTrigger
+                  className="h-6 w-fit min-w-[40px] gap-0.5 px-1 font-mono text-[10px] font-medium [&>svg]:size-3"
+                  aria-label="Chart timeframe"
+                  data-testid="mobile-chart-timeframe-select"
+                >
+                  <SelectValue placeholder="TF" />
+                </SelectTrigger>
+                <SelectContent className="z-[60]">
+                  {(chartTimeframes.length ? chartTimeframes : ALL_CHART_INTERVALS).map((tf) => (
+                    <SelectItem key={tf} value={tf}>
+                      {formatIntervalLabel(tf)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {lastLatencyMs != null && (
+                <span className="hidden font-mono text-[10px] text-muted-foreground lg:inline">
+                  {lastLatencyMs}ms
+                </span>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onExit}
+                className="h-6 w-6 shrink-0 rounded-md border"
+                title="Exit Horizontal View"
+                aria-label="Exit Mobile Horizontal View"
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          {/* Expandable selector & order-settings drawer */}
+          {topExpanded && (
+            <div className="flex max-h-[38dvh] flex-wrap items-end gap-x-1.5 gap-y-1 overflow-y-auto border-t pt-1">
+              <div className="flex shrink-0 flex-col">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                  Exchange
+                </span>
+                <Select value={exchange} onValueChange={setExchange}>
+                  <SelectTrigger className="h-7 min-w-[70px] px-2 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="z-[60]">
+                    {exchanges.map((x) => (
+                      <SelectItem key={x} value={x}>
+                        {x}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex shrink-0 flex-col">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                  Segment
+                </span>
+                <Select value={segment} onValueChange={(v) => setSegment(v as Segment)}>
+                  <SelectTrigger className="h-7 min-w-[88px] px-2 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="z-[60]">
+                    {isEquityExch ? (
+                      <SelectItem value="EQUITY">Equity</SelectItem>
+                    ) : (
+                      <>
+                        <SelectItem value="OPTIONS">Options</SelectItem>
+                        <SelectItem value="FUTURES">Futures</SelectItem>
+                      </>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {isEquityExch ? (
                 <div className="flex shrink-0 flex-col">
                   <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    Exchange
+                    Symbol
                   </span>
-                  <Select value={exchange} onValueChange={setExchange}>
-                    <SelectTrigger className="h-7 min-w-[70px] px-2 text-xs">
-                      <SelectValue />
+                  <div className="flex items-center gap-1">
+                    <Input
+                      value={instrument ? instrument.symbol : searchQuery}
+                      placeholder="Search symbol"
+                      className="h-7 w-[125px] px-2 text-xs"
+                      onChange={(e) => {
+                        setInstrument(null)
+                        setSearchQuery(e.target.value)
+                      }}
+                    />
+                    {!instrument && equityResults.length > 0 && (
+                      <Select
+                        value=""
+                        onValueChange={(sym) => {
+                          const match = equityResults.find((r) => r.symbol === sym)
+                          if (match) {
+                            setInstrument(match)
+                            setSearchQuery('')
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="h-7 min-w-[92px] px-2 text-xs">
+                          <SelectValue placeholder="Pick…" />
+                        </SelectTrigger>
+                        <SelectContent className="z-[60] max-h-60">
+                          {equityResults.slice(0, 25).map((r) => (
+                            <SelectItem key={`${r.exchange}:${r.symbol}`} value={r.symbol}>
+                              {r.symbol}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex shrink-0 flex-col">
+                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                    Underlying
+                  </span>
+                  <Select value={underlying} onValueChange={onSelectUnderlying}>
+                    <SelectTrigger className="h-7 min-w-[96px] px-2 font-mono text-xs">
+                      <SelectValue placeholder="Underlying" />
                     </SelectTrigger>
-                    <SelectContent className="z-[60]">
-                      {exchanges.map((x) => (
-                        <SelectItem key={x} value={x}>
-                          {x}
+                    <SelectContent className="z-[60] max-h-64">
+                      {underlyingOptions.slice(0, 200).map((nm) => (
+                        <SelectItem key={nm} value={nm}>
+                          {nm}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
+              )}
 
-                <div className="flex shrink-0 flex-col">
-                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    Segment
-                  </span>
-                  <Select value={segment} onValueChange={(v) => setSegment(v as Segment)}>
-                    <SelectTrigger className="h-7 min-w-[88px] px-2 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="z-[60]">
-                      {isEquityExch ? (
-                        <SelectItem value="EQUITY">Equity</SelectItem>
-                      ) : (
-                        <>
-                          <SelectItem value="OPTIONS">Options</SelectItem>
-                          <SelectItem value="FUTURES">Futures</SelectItem>
-                        </>
-                      )}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                {isEquityExch ? (
-                  <div className="flex shrink-0 flex-col">
-                    <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                      Symbol
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <Input
-                        value={instrument ? instrument.symbol : searchQuery}
-                        placeholder="Search symbol"
-                        className="h-7 w-[125px] px-2 text-xs"
-                        onChange={(e) => {
-                          setInstrument(null)
-                          setSearchQuery(e.target.value)
-                        }}
-                      />
-                      {!instrument && equityResults.length > 0 && (
-                        <Select
-                          value=""
-                          onValueChange={(sym) => {
-                            const match = equityResults.find((r) => r.symbol === sym)
-                            if (match) {
-                              setInstrument(match)
-                              setSearchQuery('')
-                            }
-                          }}
-                        >
-                          <SelectTrigger className="h-7 min-w-[92px] px-2 text-xs">
-                            <SelectValue placeholder="Pick…" />
-                          </SelectTrigger>
-                          <SelectContent className="z-[60] max-h-60">
-                            {equityResults.slice(0, 25).map((r) => (
-                              <SelectItem key={`${r.exchange}:${r.symbol}`} value={r.symbol}>
-                                {r.symbol}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex shrink-0 flex-col">
-                    <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                      Underlying
-                    </span>
-                    <Select value={underlying} onValueChange={onSelectUnderlying}>
-                      <SelectTrigger className="h-7 min-w-[96px] px-2 font-mono text-xs">
-                        <SelectValue placeholder="Underlying" />
-                      </SelectTrigger>
-                      <SelectContent className="z-[60] max-h-64">
-                        {underlyingOptions.slice(0, 200).map((nm) => (
-                          <SelectItem key={nm} value={nm}>
-                            {nm}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
-                {optionsMode && (
-                  <>
-                    <div className="flex shrink-0 flex-col">
-                      <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                        Expiry
-                      </span>
-                      <Select value={expiry} onValueChange={setExpiry} disabled={!underlying}>
-                        <SelectTrigger className="h-7 min-w-[100px] px-2 text-xs">
-                          <SelectValue placeholder="Expiry" />
-                        </SelectTrigger>
-                        <SelectContent className="z-[60] max-h-64">
-                          {expiries.map((e) => (
-                            <SelectItem key={e} value={e}>
-                              {e}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="flex shrink-0 flex-col">
-                      <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                        Call Strike
-                      </span>
-                      <Select
-                        value={ceStrike}
-                        onValueChange={setCeStrike}
-                        disabled={chain.length === 0}
-                      >
-                        <SelectTrigger className="h-7 min-w-[122px] px-2 text-xs">
-                          <SelectValue placeholder="CE" />
-                        </SelectTrigger>
-                        <SelectContent className="z-[60] max-h-64">
-                          {chain.map((r) => (
-                            <SelectItem key={`mh-ce-${r.strike}`} value={String(r.strike)}>
-                              {r.strike} {r.ce.label ? `(${r.ce.label})` : ''}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="flex shrink-0 flex-col">
-                      <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                        Put Strike
-                      </span>
-                      <Select
-                        value={peStrike}
-                        onValueChange={setPeStrike}
-                        disabled={chain.length === 0}
-                      >
-                        <SelectTrigger className="h-7 min-w-[122px] px-2 text-xs">
-                          <SelectValue placeholder="PE" />
-                        </SelectTrigger>
-                        <SelectContent className="z-[60] max-h-64">
-                          {chain.map((r) => (
-                            <SelectItem key={`mh-pe-${r.strike}`} value={String(r.strike)}>
-                              {r.strike} {r.pe.label ? `(${r.pe.label})` : ''}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </>
-                )}
-
-                {!isEquityExch && segment === 'FUTURES' && (
+              {optionsMode && (
+                <>
                   <div className="flex shrink-0 flex-col">
                     <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
                       Expiry
                     </span>
-                    <Select
-                      value={instrument?.symbol ?? ''}
-                      disabled={!underlying || futContracts.length === 0}
-                      onValueChange={(sym) => {
-                        const c = futContracts.find((x) => x.symbol === sym)
-                        if (c) {
-                          setInstrument({
-                            symbol: c.symbol,
-                            exchange,
-                            lotsize: c.lotsize,
-                            name: underlying,
-                          })
-                        }
-                      }}
-                    >
-                      <SelectTrigger className="h-7 min-w-[112px] px-2 text-xs">
+                    <Select value={expiry} onValueChange={setExpiry} disabled={!underlying}>
+                      <SelectTrigger className="h-7 min-w-[100px] px-2 text-xs">
                         <SelectValue placeholder="Expiry" />
                       </SelectTrigger>
                       <SelectContent className="z-[60] max-h-64">
-                        {futContracts.map((c) => (
-                          <SelectItem key={c.symbol} value={c.symbol}>
-                            {c.expiry}
+                        {expiries.map((e) => (
+                          <SelectItem key={e} value={e}>
+                            {e}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
                   </div>
-                )}
 
-                {/* Order Parameters inside the upper collapsible section alongside CE/PE strikes */}
-                <div className="flex shrink-0 flex-col">
-                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    {segment === 'EQUITY' ? 'Qty' : 'Lots'}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {segment === 'EQUITY' ? (
-                      <>
-                        <Button
-                          variant="outline"
-                          size="icon-sm"
-                          className="h-7 w-7"
-                          onClick={() => setEquityShares((q) => Math.max(1, q - 1))}
-                        >
-                          −
-                        </Button>
-                        <Input
-                          type="number"
-                          inputMode="numeric"
-                          min={1}
-                          value={equityShares}
-                          onChange={(e) =>
-                            setEquitySharesDirect(Math.max(1, Number(e.target.value) || 1))
-                          }
-                          className="h-7 w-14 px-1 text-center font-mono text-xs tabular-nums"
-                        />
-                        <Button
-                          variant="outline"
-                          size="icon-sm"
-                          className="h-7 w-7"
-                          onClick={() => setEquityShares((q) => q + 1)}
-                        >
-                          +
-                        </Button>
-                      </>
-                    ) : (
-                      <>
-                        <Button
-                          variant="outline"
-                          size="icon-sm"
-                          className="h-7 w-7"
-                          onClick={() => setLots((n) => Math.max(1, n - 1))}
-                        >
-                          −
-                        </Button>
-                        <Input
-                          type="number"
-                          inputMode="numeric"
-                          min={1}
-                          max={maxLots}
-                          value={lots}
-                          onChange={(e) =>
-                            setLotsDirect(
-                              Math.max(
-                                1,
-                                Math.min(maxLots, Math.floor(Number(e.target.value) || 1))
-                              )
-                            )
-                          }
-                          className="h-7 w-14 px-1 text-center font-mono text-xs tabular-nums"
-                        />
-                        <Button
-                          variant="outline"
-                          size="icon-sm"
-                          className="h-7 w-7"
-                          onClick={() => setLots((n) => Math.min(maxLots, n + 1))}
-                        >
-                          +
-                        </Button>
-                      </>
-                    )}
+                  <div className="flex shrink-0 flex-col">
+                    <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                      Call Strike
+                    </span>
+                    <Select
+                      value={ceStrike}
+                      onValueChange={setCeStrike}
+                      disabled={chain.length === 0}
+                    >
+                      <SelectTrigger className="h-7 min-w-[122px] px-2 text-xs">
+                        <SelectValue placeholder="CE" />
+                      </SelectTrigger>
+                      <SelectContent className="z-[60] max-h-64">
+                        {chain.map((r) => (
+                          <SelectItem key={`mh-ce-${r.strike}`} value={String(r.strike)}>
+                            {r.strike} {r.ce.label ? `(${r.ce.label})` : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                   </div>
-                </div>
 
+                  <div className="flex shrink-0 flex-col">
+                    <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                      Put Strike
+                    </span>
+                    <Select
+                      value={peStrike}
+                      onValueChange={setPeStrike}
+                      disabled={chain.length === 0}
+                    >
+                      <SelectTrigger className="h-7 min-w-[122px] px-2 text-xs">
+                        <SelectValue placeholder="PE" />
+                      </SelectTrigger>
+                      <SelectContent className="z-[60] max-h-64">
+                        {chain.map((r) => (
+                          <SelectItem key={`mh-pe-${r.strike}`} value={String(r.strike)}>
+                            {r.strike} {r.pe.label ? `(${r.pe.label})` : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </>
+              )}
+
+              {!isEquityExch && segment === 'FUTURES' && (
                 <div className="flex shrink-0 flex-col">
                   <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    ProductType
+                    Expiry
                   </span>
-                  <Select value={product} onValueChange={(v) => setProduct(v as ScalpingProduct)}>
-                    <SelectTrigger className="h-7 min-w-[78px] px-2 text-xs">
-                      <SelectValue />
+                  <Select
+                    value={instrument?.symbol ?? ''}
+                    disabled={!underlying || futContracts.length === 0}
+                    onValueChange={(sym) => {
+                      const c = futContracts.find((x) => x.symbol === sym)
+                      if (c) {
+                        setInstrument({
+                          symbol: c.symbol,
+                          exchange,
+                          lotsize: c.lotsize,
+                          name: underlying,
+                        })
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="h-7 min-w-[112px] px-2 text-xs">
+                      <SelectValue placeholder="Expiry" />
                     </SelectTrigger>
-                    <SelectContent className="z-[60]">
-                      <SelectItem value="MIS">MIS</SelectItem>
-                      {segment !== 'EQUITY' && <SelectItem value="NRML">NRML</SelectItem>}
-                      {segment === 'EQUITY' && <SelectItem value="CNC">CNC</SelectItem>}
+                    <SelectContent className="z-[60] max-h-64">
+                      {futContracts.map((c) => (
+                        <SelectItem key={c.symbol} value={c.symbol}>
+                          {c.expiry}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
+              )}
 
-                <div className="flex shrink-0 flex-col">
-                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    OrderType
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <Select
-                      value={orderType}
-                      onValueChange={(v) => setOrderType(v as 'MARKET' | 'LIMIT')}
-                    >
-                      <SelectTrigger className="h-7 min-w-[84px] px-2 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="z-[60]">
-                        <SelectItem value="MARKET">Market</SelectItem>
-                        <SelectItem value="LIMIT">Limit</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    {orderType === 'LIMIT' && (
+              {/* Order Parameters inside the upper collapsible section alongside CE/PE strikes */}
+              <div className="flex shrink-0 flex-col">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                  {segment === 'EQUITY' ? 'Qty' : 'Lots'}
+                </span>
+                <div className="flex items-center gap-1">
+                  {segment === 'EQUITY' ? (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        className="h-7 w-7"
+                        onClick={() => setEquityShares((q) => Math.max(1, q - 1))}
+                      >
+                        −
+                      </Button>
                       <Input
                         type="number"
-                        inputMode="decimal"
-                        value={limitPrice}
-                        onChange={(e) => setLimitPrice(e.target.value)}
-                        placeholder="Price"
-                        className="h-7 w-16 px-1.5 font-mono text-xs"
+                        inputMode="numeric"
+                        min={1}
+                        value={equityShares}
+                        onChange={(e) =>
+                          setEquitySharesDirect(Math.max(1, Number(e.target.value) || 1))
+                        }
+                        className="h-7 w-14 px-1 text-center font-mono text-xs tabular-nums"
                       />
-                    )}
-                  </div>
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        className="h-7 w-7"
+                        onClick={() => setEquityShares((q) => q + 1)}
+                      >
+                        +
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        className="h-7 w-7"
+                        onClick={() => setLots((n) => Math.max(1, n - 1))}
+                      >
+                        −
+                      </Button>
+                      <Input
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={maxLots}
+                        value={lots}
+                        onChange={(e) =>
+                          setLotsDirect(
+                            Math.max(1, Math.min(maxLots, Math.floor(Number(e.target.value) || 1)))
+                          )
+                        }
+                        className="h-7 w-14 px-1 text-center font-mono text-xs tabular-nums"
+                      />
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        className="h-7 w-7"
+                        onClick={() => setLots((n) => Math.min(maxLots, n + 1))}
+                      >
+                        +
+                      </Button>
+                    </>
+                  )}
                 </div>
-
-                <div className="flex shrink-0 flex-col" title="Auto stop-loss on every entry">
-                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">SL</span>
-                  <div className="flex items-center gap-1">
-                    <Checkbox
-                      checked={predefSlOn}
-                      onCheckedChange={(v) => setPredefSlOn(v === true)}
-                    />
-                    <Input
-                      type="number"
-                      inputMode="decimal"
-                      disabled={!predefSlOn}
-                      value={predefSlValue}
-                      onChange={(e) => setPredefSlValue(e.target.value)}
-                      placeholder="0"
-                      className="h-7 w-12 px-1 text-center font-mono text-xs"
-                    />
-                    <Select
-                      value={predefSlUnit}
-                      onValueChange={(v) => setPredefSlUnit(v as 'PTS' | 'PCT')}
-                    >
-                      <SelectTrigger className="h-7 min-w-[60px] px-1.5 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="z-[60]">
-                        <SelectItem value="PTS">Pts</SelectItem>
-                        <SelectItem value="PCT">%</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div className="flex shrink-0 flex-col" title="Auto target on every entry">
-                  <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
-                    Target
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <Checkbox
-                      checked={predefTgtOn}
-                      onCheckedChange={(v) => setPredefTgtOn(v === true)}
-                    />
-                    <Input
-                      type="number"
-                      inputMode="decimal"
-                      disabled={!predefTgtOn}
-                      value={predefTgtValue}
-                      onChange={(e) => setPredefTgtValue(e.target.value)}
-                      placeholder="0"
-                      className="h-7 w-12 px-1 text-center font-mono text-xs"
-                    />
-                    <Select
-                      value={predefTgtUnit}
-                      onValueChange={(v) => setPredefTgtUnit(v as 'PTS' | 'PCT')}
-                    >
-                      <SelectTrigger className="h-7 min-w-[60px] px-1.5 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="z-[60]">
-                        <SelectItem value="PTS">Pts</SelectItem>
-                        <SelectItem value="PCT">%</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1 font-mono text-[11px] leading-tight">
-                <span className="font-semibold">
-                  {exchange} · {optionsMode ? `${underlying} ${expiry}` : singleLeg?.symbol || '—'}
-                </span>
-                {optionsMode && (
-                  <span className="text-muted-foreground">
-                    CE {ceStrike || '—'} · PE {peStrike || '—'}
-                  </span>
-                )}
-                <span className="text-muted-foreground">
-                  · {segment === 'EQUITY' ? `${equityShares} qty` : `${lots} lot`} · {product} ·{' '}
-                  {orderType}
-                  {predefSlOn && predefSlValue
-                    ? ` · SL ${predefSlValue}${predefSlUnit === 'PCT' ? '%' : 'pt'}`
-                    : ''}
-                  {predefTgtOn && predefTgtValue
-                    ? ` · TP ${predefTgtValue}${predefTgtUnit === 'PCT' ? '%' : 'pt'}`
-                    : ''}
-                </span>
               </div>
-            )}
-          </div>
 
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={onExit}
-            className="h-8 w-8 shrink-0 rounded-xl border"
-            title="Exit Horizontal View"
-            aria-label="Exit Mobile Horizontal View"
-          >
-            <X className="h-4 w-4" />
-          </Button>
+              <div className="flex shrink-0 flex-col">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                  ProductType
+                </span>
+                <Select value={product} onValueChange={(v) => setProduct(v as ScalpingProduct)}>
+                  <SelectTrigger className="h-7 min-w-[78px] px-2 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="z-[60]">
+                    <SelectItem value="MIS">MIS</SelectItem>
+                    {segment !== 'EQUITY' && <SelectItem value="NRML">NRML</SelectItem>}
+                    {segment === 'EQUITY' && <SelectItem value="CNC">CNC</SelectItem>}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex shrink-0 flex-col">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">
+                  OrderType
+                </span>
+                <div className="flex items-center gap-1">
+                  <Select
+                    value={orderType}
+                    onValueChange={(v) => setOrderType(v as 'MARKET' | 'LIMIT')}
+                  >
+                    <SelectTrigger className="h-7 min-w-[84px] px-2 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="z-[60]">
+                      <SelectItem value="MARKET">Market</SelectItem>
+                      <SelectItem value="LIMIT">Limit</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  {orderType === 'LIMIT' && (
+                    <Input
+                      type="number"
+                      inputMode="decimal"
+                      value={limitPrice}
+                      onChange={(e) => setLimitPrice(e.target.value)}
+                      placeholder="Price"
+                      className="h-7 w-16 px-1.5 font-mono text-xs"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 flex-col" title="Auto stop-loss on every entry">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">SL</span>
+                <div className="flex items-center gap-1">
+                  <Checkbox
+                    checked={predefSlOn}
+                    onCheckedChange={(v) => setPredefSlOn(v === true)}
+                  />
+                  <Input
+                    type="number"
+                    inputMode="decimal"
+                    disabled={!predefSlOn}
+                    value={predefSlValue}
+                    onChange={(e) => setPredefSlValue(e.target.value)}
+                    placeholder="0"
+                    className="h-7 w-12 px-1 text-center font-mono text-xs"
+                  />
+                  <Select
+                    value={predefSlUnit}
+                    onValueChange={(v) => setPredefSlUnit(v as 'PTS' | 'PCT')}
+                  >
+                    <SelectTrigger className="h-7 min-w-[60px] px-1.5 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="z-[60]">
+                      <SelectItem value="PTS">Pts</SelectItem>
+                      <SelectItem value="PCT">%</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 flex-col" title="Auto target on every entry">
+                <span className="mb-0.5 text-[9px] leading-none text-muted-foreground">Target</span>
+                <div className="flex items-center gap-1">
+                  <Checkbox
+                    checked={predefTgtOn}
+                    onCheckedChange={(v) => setPredefTgtOn(v === true)}
+                  />
+                  <Input
+                    type="number"
+                    inputMode="decimal"
+                    disabled={!predefTgtOn}
+                    value={predefTgtValue}
+                    onChange={(e) => setPredefTgtValue(e.target.value)}
+                    placeholder="0"
+                    className="h-7 w-12 px-1 text-center font-mono text-xs"
+                  />
+                  <Select
+                    value={predefTgtUnit}
+                    onValueChange={(v) => setPredefTgtUnit(v as 'PTS' | 'PCT')}
+                  >
+                    <SelectTrigger className="h-7 min-w-[60px] px-1.5 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="z-[60]">
+                      <SelectItem value="PTS">Pts</SelectItem>
+                      <SelectItem value="PCT">%</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Compact 1-line summary strip + inline armed limits + chart timeframe */}
+        {/* Single-line KPI summary strip — horizontal swipe if narrow, zero vertical line bloat */}
         <div
           data-testid="mobile-horizontal-summary"
-          className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] leading-tight"
+          className="flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto font-mono text-[10px] leading-tight whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {segment !== 'EQUITY' && (
-            <span className="text-muted-foreground">
-              {lots * (activeLotsize || 0)} qty ({lots}×{activeLotsize || '?'}
-              {lots > perOrderLots
-                ? ` · ${Math.ceil(lots / perOrderLots)} ord`
-                : activeLotsize > 0
-                  ? ` · max ${perOrderLots}/ord`
-                  : ''}
-              )
-            </span>
-          )}
-          {optionsMode
-            ? (ceOrderValue !== null || peOrderValue !== null) && (
-                <span>
-                  Val:{' '}
-                  <span className="font-semibold">CE {formatOrderValue(ceOrderValue ?? 0)}</span>
-                  {' · '}
-                  <span className="font-semibold">PE {formatOrderValue(peOrderValue ?? 0)}</span>
-                </span>
-              )
-            : orderValue !== null && (
-                <span>
-                  Val: <span className="font-semibold">{formatOrderValue(orderValue)}</span>
-                </span>
-              )}
-          <span>
-            Net: <span className="font-semibold">{netQty}</span>
-          </span>
           <span
             className={`rounded px-1.5 py-0.5 font-semibold tabular-nums ${
               mtm >= 0
@@ -1135,6 +1499,44 @@ export function MobileHorizontalScalping({
             }`}
           >
             MTM {mtm.toFixed(2)}
+          </span>
+          {segment !== 'EQUITY' && (
+            <span
+              className="text-muted-foreground tabular-nums"
+              title={
+                lots > perOrderLots
+                  ? `Auto-splits into ${Math.ceil(lots / perOrderLots)} orders (max ${perOrderLots}/ord)`
+                  : `Max ${perOrderLots} lots/order`
+              }
+            >
+              {lots * (activeLotsize || 0)} ({lots}×{activeLotsize || '?'})
+            </span>
+          )}
+          {optionsMode
+            ? (ceOrderValue !== null || peOrderValue !== null) && (
+                <span className="text-muted-foreground tabular-nums">
+                  <span className="font-semibold text-foreground">
+                    CE {formatOrderValue(ceOrderValue ?? 0)}
+                  </span>
+                  {' · '}
+                  <span className="font-semibold text-foreground">
+                    PE {formatOrderValue(peOrderValue ?? 0)}
+                  </span>
+                </span>
+              )
+            : orderValue !== null && (
+                <span className="text-muted-foreground tabular-nums">
+                  Val{' '}
+                  <span className="font-semibold text-foreground">
+                    {formatOrderValue(orderValue)}
+                  </span>
+                </span>
+              )}
+          <span
+            data-testid="mobile-horizontal-net"
+            className="rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 tabular-nums"
+          >
+            Net <span className="font-semibold">{netQty}</span>
           </span>
           {availableCapital !== null && (
             <span
@@ -1185,7 +1587,7 @@ export function MobileHorizontalScalping({
           </span>
 
           {pendingLimits.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 font-sans">
+            <div className="ml-auto flex shrink-0 items-center gap-1 font-sans">
               {pendingLimits.map((pl) => (
                 <span
                   key={pl.id}
@@ -1210,38 +1612,10 @@ export function MobileHorizontalScalping({
                 className="h-5 px-1.5 text-[10px]"
                 onClick={onCancelAll}
               >
-                Cancel Limits
+                Cancel
               </Button>
             </div>
           )}
-
-          <div className="ml-auto flex items-center gap-1.5 font-sans">
-            <div className="flex items-center gap-1">
-              <span className="text-[10px] text-muted-foreground">TF</span>
-              <Select value={chartTf} onValueChange={setChartTf}>
-                <SelectTrigger
-                  className="h-5 min-w-[60px] px-1.5 text-[10px] font-medium"
-                  aria-label="Chart timeframe"
-                  data-testid="mobile-chart-timeframe-select"
-                >
-                  <SelectValue placeholder="TF" />
-                </SelectTrigger>
-                <SelectContent className="z-[60]">
-                  {(chartTimeframes.length ? chartTimeframes : ALL_CHART_INTERVALS).map((tf) => (
-                    <SelectItem key={tf} value={tf}>
-                      {formatIntervalLabel(tf)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {lastLatencyMs != null && (
-              <span className="font-mono text-[10px] text-muted-foreground">{lastLatencyMs}ms</span>
-            )}
-            <Badge variant={wsBadge.variant} className="h-4 px-1.5 text-[10px]">
-              {!isAuthenticated && isFallbackMode ? 'REST' : wsBadge.label}
-            </Badge>
-          </div>
         </div>
 
         {/* Compact 7-column running-positions strip directly below summary strip (hidden when no open positions so chart gets full height) */}
@@ -1251,18 +1625,18 @@ export function MobileHorizontalScalping({
           return (
             <div
               data-testid="mobile-horizontal-positions"
-              className="max-h-[56px] w-full min-w-0 shrink-0 overflow-y-auto overflow-x-hidden rounded-lg border bg-card"
+              className="max-h-[48px] w-full min-w-0 shrink-0 overflow-x-hidden overflow-y-auto rounded-lg border bg-card"
             >
-              <table className="w-full text-left font-mono text-[10px] leading-tight">
+              <table className="w-full text-left font-mono text-[9.5px] leading-tight">
                 <thead className="sticky top-0 z-[1] border-b bg-muted/80 text-muted-foreground backdrop-blur-xs">
                   <tr>
-                    <th className="whitespace-nowrap px-1.5 py-0.5">Symbol</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5">Product</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5">Side</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5 text-right">Net Qty</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5 text-right">LTP</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5 text-right">SL</th>
-                    <th className="whitespace-nowrap px-1.5 py-0.5 text-right">TP</th>
+                    <th className="px-1 py-0.5 whitespace-nowrap">Symbol</th>
+                    <th className="px-1 py-0.5 whitespace-nowrap">Product</th>
+                    <th className="px-1 py-0.5 whitespace-nowrap">Side</th>
+                    <th className="px-1 py-0.5 text-right whitespace-nowrap">Net Qty</th>
+                    <th className="px-1 py-0.5 text-right whitespace-nowrap">LTP</th>
+                    <th className="px-1 py-0.5 text-right whitespace-nowrap">SL</th>
+                    <th className="px-1 py-0.5 text-right whitespace-nowrap">TP</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1273,12 +1647,12 @@ export function MobileHorizontalScalping({
                         key={`mh-${r.exchange}:${r.symbol}:${r.product}`}
                         className="border-b last:border-0"
                       >
-                        <td className="max-w-[140px] truncate whitespace-nowrap px-1.5 py-0.5 font-semibold">
+                        <td className="max-w-[130px] truncate px-1 py-0.5 font-semibold whitespace-nowrap">
                           {r.symbol}
                         </td>
-                        <td className="whitespace-nowrap px-1.5 py-0.5">{r.product}</td>
+                        <td className="px-1 py-0.5 whitespace-nowrap">{r.product}</td>
                         <td
-                          className={`whitespace-nowrap px-1.5 py-0.5 ${
+                          className={`px-1 py-0.5 whitespace-nowrap ${
                             r.side === 'BUY'
                               ? 'text-green-600'
                               : r.side === 'SELL'
@@ -1288,16 +1662,16 @@ export function MobileHorizontalScalping({
                         >
                           {r.side}
                         </td>
-                        <td className="whitespace-nowrap px-1.5 py-0.5 text-right tabular-nums">
+                        <td className="px-1 py-0.5 text-right tabular-nums whitespace-nowrap">
                           {r.netQty}
                         </td>
-                        <td className="whitespace-nowrap px-1.5 py-0.5 text-right tabular-nums">
+                        <td className="px-1 py-0.5 text-right tabular-nums whitespace-nowrap">
                           {r.ltp ? r.ltp.toFixed(dec) : '—'}
                         </td>
-                        <td className="whitespace-nowrap px-1.5 py-0.5 text-right tabular-nums">
+                        <td className="px-1 py-0.5 text-right tabular-nums whitespace-nowrap">
                           {r.sl != null ? r.sl.toFixed(dec) : '-'}
                         </td>
-                        <td className="whitespace-nowrap px-1.5 py-0.5 text-right tabular-nums">
+                        <td className="px-1 py-0.5 text-right tabular-nums whitespace-nowrap">
                           {r.target != null ? r.target.toFixed(dec) : '-'}
                         </td>
                       </tr>
@@ -1309,20 +1683,40 @@ export function MobileHorizontalScalping({
           )
         })()}
 
-        {/* Row 4: Call Actions | Center Graph | Close All + Put Actions */}
+        {/* Main Workspace: Portrait stacks Chart <-> Option Chain -> 3-Button Thumb Dock; Landscape places Chain <-> Chart | Action Column */}
         {isPortraitLayout ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-hidden">
             {graphPanel}
-            <div className="grid grid-cols-2 items-end gap-2">
-              {callActionColumn}
-              {putActionColumn}
-            </div>
+            {panelResizer}
+            {optionChainPanel}
+            <div className="pt-0.5">{actionDock}</div>
           </div>
         ) : (
-          <div className="flex min-h-0 w-full min-w-0 flex-1 items-stretch gap-1.5">
-            {callActionColumn}
+          <div className="flex min-h-0 w-full min-w-0 flex-1 items-stretch gap-0.5 overflow-hidden">
+            {panelFocus !== 'chart' && (
+              <>
+                <div
+                  ref={landscapeChainWrapRef}
+                  style={
+                    panelFocus === 'balanced' && landscapeChainWidth != null
+                      ? { width: landscapeChainWidth }
+                      : undefined
+                  }
+                  className={
+                    panelFocus === 'chain'
+                      ? 'flex min-h-0 min-w-[160px] flex-1 flex-col'
+                      : landscapeChainWidth != null
+                        ? 'flex min-h-0 shrink-0 flex-col'
+                        : 'flex min-h-0 w-[136px] shrink-0 flex-col sm:w-[152px]'
+                  }
+                >
+                  {optionChainPanel}
+                </div>
+                {panelResizer}
+              </>
+            )}
             {graphPanel}
-            {putActionColumn}
+            <div className="flex min-h-0 shrink-0 pl-1">{actionDock}</div>
           </div>
         )}
       </div>

@@ -60,7 +60,7 @@ const DEFAULT_STRIKE_COUNT = 20
 // so this is only the single-order slice size, not an input ceiling.
 const DEFAULT_PER_ORDER_LOTS = 50
 const MAX_ENTRY_QUANTITY = 100_000 // server sanity ceiling (MAX_ORDER_QUANTITY)
-const ORDER_COOLDOWN_MS = 120 // min gap between two order fires (anti double-fire)
+const ORDER_COOLDOWN_MS = 50 // per-leg min gap between two identical fires (allows instant CE+PE flips)
 const ARMED_STORAGE_KEY = 'scalping.armed'
 // Live charts are OFF by default (opt-in). Three live candlestick charts each
 // open their own market-data subscription and poll broker history, so keeping
@@ -998,7 +998,7 @@ export default function Scalping() {
   // Min gap between two order fires. Bounds the rate (prevents accidental
   // double-taps and held-key bursts) while still allowing deliberate fast
   // scalping. Held-key auto-repeat is additionally filtered via e.repeat below.
-  const lastFireRef = useRef(0)
+  const lastFireMapRef = useRef<Map<string, number>>(new Map())
 
   // Armed synthetic limits (WebSocket-triggered entries): loaded once per
   // trading mode and refreshed by the monitor's 'scalping_limit_update'
@@ -1124,8 +1124,10 @@ export default function Scalping() {
         return
       }
       const now = Date.now()
-      if (now - lastFireRef.current < ORDER_COOLDOWN_MS) return
-      lastFireRef.current = now
+      const legFireKey = `${leg.exchange}:${leg.symbol}:${action}`
+      const lastLegFire = lastFireMapRef.current.get(legFireKey) ?? 0
+      if (now - lastLegFire < ORDER_COOLDOWN_MS) return
+      lastFireMapRef.current.set(legFireKey, now)
       // Equity trades in whole shares (no lots); derivatives in lots * lot size.
       const isEquity = s.segment === 'EQUITY'
       const quantity = isEquity ? s.equityShares : s.lots * leg.lotsize

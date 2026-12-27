@@ -672,8 +672,10 @@ def _validate_entry(data: dict):
             400,
         )
 
+    split_chunk = 0
     if _is_derivative(exchange):
-        # Derivatives trade in lots: enforce lot-size multiple.
+        # Derivatives trade in lots: enforce lot-size multiple in a single lookup
+        # that also computes the freeze-safe split chunk for _place_entry.
         if lots is not None:
             try:
                 lots = int(lots)
@@ -681,9 +683,21 @@ def _validate_entry(data: dict):
                 return None, ({"status": "error", "message": "lots must be an integer"}, 400)
             if lots < 1:
                 return None, ({"status": "error", "message": "lots must be at least 1"}, 400)
-        qty_err = _validate_quantity(symbol, exchange, quantity)
-        if qty_err:
-            return None, ({"status": "error", "message": qty_err}, 400)
+        lotsize, chunk = _lot_rules(symbol, exchange)
+        if lotsize <= 0:
+            return None, (
+                {"status": "error", "message": f"Unknown symbol or lot size unavailable: {symbol}"},
+                400,
+            )
+        if quantity % lotsize != 0:
+            return None, (
+                {
+                    "status": "error",
+                    "message": f"quantity must be a whole number of lots (lot size {lotsize})",
+                },
+                400,
+            )
+        split_chunk = chunk if chunk > 0 and quantity > chunk else 0
     # Equity (NSE/BSE) trades in whole shares; quantity bounds above are sufficient.
 
     return (
@@ -694,13 +708,23 @@ def _validate_entry(data: dict):
             "product": product,
             "quantity": quantity,
             "lots": lots,
+            "split_chunk": split_chunk,
         },
         None,
     )
 
 
 def _place_entry(
-    symbol, exchange, action, product, quantity, api_key, auth_token, broker, ltp=None
+    symbol,
+    exchange,
+    action,
+    product,
+    quantity,
+    api_key,
+    auth_token,
+    broker,
+    ltp=None,
+    split_chunk=None,
 ):
     """Place a freeze-safe MARKET entry and track the instrument on success.
 
@@ -722,9 +746,12 @@ def _place_entry(
             prefetched_quote = None
 
     # Auto-split entry orders that exceed the exchange freeze limit, just like
-    # _reducing_exit already does for close/SL orders. Chunk = the largest
-    # whole-lot quantity a single order may carry; 0 means one order suffices.
-    split_chunk = _entry_split_chunk(symbol, exchange, quantity) if _is_derivative(exchange) else 0
+    # _reducing_exit already does for close/SL orders. Reuse precomputed
+    # split_chunk from _validate_entry when available to avoid a duplicate DB lookup.
+    if split_chunk is None:
+        split_chunk = (
+            _entry_split_chunk(symbol, exchange, quantity) if _is_derivative(exchange) else 0
+        )
 
     if split_chunk:
         # Quantity exceeds the freeze limit — route through split_order_service.
@@ -801,6 +828,7 @@ def order():
         auth_token,
         broker,
         ltp=data.get("ltp"),
+        split_chunk=values.get("split_chunk"),
     )
     return jsonify(response), status_code
 

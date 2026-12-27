@@ -357,3 +357,172 @@ class TestSandboxImmediateTaggingAndConfigCache:
             sandbox_db.db_session.query(sandbox_db.SandboxFunds).filter_by(user_id=uid).delete()
             sandbox_db.db_session.commit()
             sandbox_db.db_session.remove()
+
+
+class TestUltraFastMultiOrderAndScalpingCache:
+    def test_live_split_order_runs_concurrent_wave_within_rate_limit(self, monkeypatch):
+        import time as real_time
+
+        from services import split_order_service as sos
+
+        def slow_broker_api(order_data, auth_token):
+            real_time.sleep(0.04)  # 40ms simulated broker HTTP RTT per order
+            return SimpleNamespace(status=200), {}, f"oid-{order_data['quantity']}"
+
+        broker_module = SimpleNamespace(place_order_api=slow_broker_api)
+        monkeypatch.setattr(sos, "import_broker_module", lambda b: broker_module)
+        monkeypatch.setattr(sos, "get_analyze_mode", lambda: False)
+        monkeypatch.setattr(sos.bus, "publish", lambda ev: None)
+        monkeypatch.setenv("ORDER_RATE_LIMIT", "10 per second")
+
+        t0 = real_time.perf_counter()
+        success, response, code = sos.split_order_with_auth(
+            {
+                "strategy": "Scalping",
+                "symbol": "NIFTY26DEC2424000CE",
+                "exchange": "NFO",
+                "action": "BUY",
+                "quantity": 7085,  # 4 * 1755 + 65 = 5 child orders
+                "splitsize": 1755,
+                "pricetype": "MARKET",
+                "product": "NRML",
+            },
+            "tok",
+            "zerodha",
+            {"apikey": "key"},
+        )
+        elapsed_ms = (real_time.perf_counter() - t0) * 1000.0
+
+        assert success is True and code == 200
+        assert [r["quantity"] for r in response["results"]] == [1755, 1755, 1755, 1755, 65]
+        # 5 * 40ms serial + 4 * 100ms sleep = 600ms previously; parallel wave finishes in ~40-90ms
+        assert elapsed_ms < 140.0
+
+    def test_analyze_split_order_executes_atomically_in_one_batch(self, monkeypatch):
+        sandbox_db.init_db()
+        book.init_strategy_book_db()
+        with sandbox_db._config_cache_lock:
+            sandbox_db._config_cache.clear()
+
+        import sandbox.execution_engine as ee
+        import sandbox.fund_manager as fm
+        import sandbox.order_manager as om
+        import services.sandbox_service as ss
+        import services.split_order_service as sos
+        import utils.event_bus as eb
+
+        sym = SimpleNamespace(
+            symbol="NIFTY26DEC2424000CE",
+            exchange="NFO",
+            lotsize=65,
+            tick_size=0.05,
+            contract_value=1.0,
+        )
+        monkeypatch.setattr(om, "get_symbol_info", lambda s, e: sym)
+        monkeypatch.setattr(ee, "get_symbol_info", lambda s, e: sym)
+        monkeypatch.setattr(fm, "get_symbol_info", lambda s, e: sym)
+        monkeypatch.setattr(eb.bus, "publish", lambda ev: None)
+        monkeypatch.setattr(sos, "get_analyze_mode", lambda: True)
+        uid = "split-batch-latency-user"
+        monkeypatch.setattr(ss, "get_user_id_from_apikey", lambda k: uid)
+
+        ok, resp, code = sos.split_order_with_auth(
+            {
+                "strategy": "Scalping",
+                "symbol": "NIFTY26DEC2424000CE",
+                "exchange": "NFO",
+                "action": "BUY",
+                "quantity": 5330,  # 3 * 1755 + 65 = 4 child orders
+                "splitsize": 1755,
+                "pricetype": "MARKET",
+                "product": "NRML",
+            },
+            "tok",
+            "zerodha",
+            {"apikey": "key"},
+            prefetched_quote={"ltp": 120.0},
+        )
+        assert ok is True and code == 200, resp
+        assert [r["quantity"] for r in resp["results"]] == [1755, 1755, 1755, 65]
+
+        order_ids = [r["orderid"] for r in resp["results"]]
+        try:
+            assert (
+                sandbox_db.db_session.query(sandbox_db.SandboxOrders)
+                .filter(sandbox_db.SandboxOrders.orderid.in_(order_ids))
+                .count()
+                == 4
+            )
+            assert (
+                sandbox_db.db_session.query(sandbox_db.SandboxTrades)
+                .filter(sandbox_db.SandboxTrades.orderid.in_(order_ids))
+                .count()
+                == 4
+            )
+            pos = (
+                sandbox_db.db_session.query(sandbox_db.SandboxPositions)
+                .filter_by(user_id=uid, symbol="NIFTY26DEC2424000CE")
+                .one()
+            )
+            assert pos.quantity == 5330
+            assert (
+                book.db_session.query(book.StrategyOrderTag)
+                .filter(book.StrategyOrderTag.orderid.in_(order_ids))
+                .count()
+                == 4
+            )
+            is_ok, disc = fm.validate_margin_consistency(uid)
+            assert is_ok is True and disc == 0
+        finally:
+            book.db_session.query(book.StrategyOrderTag).filter(
+                book.StrategyOrderTag.orderid.in_(order_ids)
+            ).delete(synchronize_session=False)
+            book.db_session.query(book.StrategyPosition).filter_by(user_id=uid).delete()
+            book.db_session.commit()
+            book.db_session.remove()
+            sandbox_db.db_session.query(sandbox_db.SandboxTrades).filter_by(user_id=uid).delete()
+            sandbox_db.db_session.query(sandbox_db.SandboxOrders).filter_by(user_id=uid).delete()
+            sandbox_db.db_session.query(sandbox_db.SandboxPositions).filter_by(user_id=uid).delete()
+            sandbox_db.db_session.query(sandbox_db.SandboxFunds).filter_by(user_id=uid).delete()
+            sandbox_db.db_session.commit()
+            sandbox_db.db_session.remove()
+
+    def test_scalping_track_symbol_cache_skips_repeat_queries(self, tmp_path, monkeypatch):
+        from sqlalchemy import event
+
+        import database.scalping_db as sdb
+
+        own = create_engine(f"sqlite:///{tmp_path / 'scalping.db'}", poolclass=NullPool)
+        session = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=own))
+        sdb.Base.metadata.create_all(bind=own)
+        monkeypatch.setattr(sdb, "db_session", session)
+        with sdb._tracked_lock:
+            sdb._tracked_cache.clear()
+
+        sql_count = 0
+
+        def count_sql(conn, cursor, statement, parameters, context, executemany):
+            nonlocal sql_count
+            if "scalping_tracked_symbol" in statement.lower():
+                sql_count += 1
+
+        event.listen(own, "before_cursor_execute", count_sql)
+        try:
+            assert sdb.track_symbol("NIFTY26DEC2424000CE", "NFO", "NRML", mode="live") is True
+            first_count = sql_count
+            assert first_count >= 1
+
+            # Repeat tracking on the same symbol uses cache (0 SQLite roundtrips)
+            assert sdb.track_symbol("NIFTY26DEC2424000CE", "NFO", "NRML", mode="live") is True
+            assert sdb.track_symbol("NIFTY26DEC2424000CE", "NFO", "NRML", mode="live") is True
+            assert sql_count == first_count
+
+            # Clearing tracked symbols invalidates the cache
+            assert sdb.clear_tracked_symbols(mode="live") is True
+            count_after_clear = sql_count
+            assert sdb.track_symbol("NIFTY26DEC2424000CE", "NFO", "NRML", mode="live") is True
+            assert sql_count > count_after_clear
+        finally:
+            event.remove(own, "before_cursor_execute", count_sql)
+            session.remove()
+            own.dispose()

@@ -2,6 +2,7 @@ import copy
 import importlib
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 from database.auth_db import get_auth_token_broker
@@ -25,14 +26,20 @@ MAX_ORDERS = 100
 
 
 # Get rate limit from environment (default: 10 per second)
-def get_order_rate_limit():
-    """Parse ORDER_RATE_LIMIT and return delay in seconds between orders"""
+def get_order_rate_limit_count() -> int:
+    """Parse integer order-per-second rate limit from ORDER_RATE_LIMIT."""
     rate_limit_str = os.getenv("ORDER_RATE_LIMIT", "10 per second")
     try:
         rate = int(rate_limit_str.split()[0])
-        return 1.0 / rate if rate > 0 else 0.1
+        return rate if rate > 0 else 10
     except (ValueError, IndexError):
-        return 0.1  # Default 100ms delay
+        return 10
+
+
+def get_order_rate_limit():
+    """Parse ORDER_RATE_LIMIT and return delay in seconds between orders"""
+    rate = get_order_rate_limit_count()
+    return 1.0 / rate if rate > 0 else 0.1
 
 
 def emit_analyzer_error(request_data: dict[str, Any], error_message: str) -> dict[str, Any]:
@@ -221,9 +228,13 @@ def split_order_with_auth(
         ))
         return False, error_response, 400
 
+    order_quantities = [split_size] * num_full_orders + (
+        [remaining_qty] if remaining_qty > 0 else []
+    )
+
     # If in analyze mode, route to sandbox for sandbox trading
     if get_analyze_mode():
-        from services.sandbox_service import sandbox_place_order
+        import services.sandbox_service as sandbox_service
 
         api_key = original_data.get("apikey")
         if not api_key:
@@ -267,68 +278,75 @@ def split_order_with_auth(
                     f"Quote pre-fetch failed for split order, falling back to per-order fetch: {e}"
                 )
 
-        # Place full-size orders in sandbox
-        for i in range(num_full_orders):
-            order_data = copy.deepcopy(split_data)
-            order_data["quantity"] = str(split_size)
-            order_data["apikey"] = api_key
-
-            # Place order in sandbox with pre-fetched quote
-            success, response, status_code = sandbox_place_order(
-                order_data,
+        # Atomic batch fast-path for unpatched real sandbox_place_order + MARKET slices:
+        # replaces 6*N serial SQLite commits with 1 atomic commit + 1 batch tag write.
+        sandbox_fn = sandbox_service.sandbox_place_order
+        is_real_sandbox = (
+            getattr(sandbox_fn, "__module__", "") == "services.sandbox_service"
+            and getattr(sandbox_fn, "__name__", "") == "sandbox_place_order"
+        )
+        batch_handled = False
+        if (
+            is_real_sandbox
+            and len(order_quantities) > 1
+            and str(split_data.get("pricetype") or split_data.get("price_type") or "MARKET").upper()
+            == "MARKET"
+            and quote_to_use is not None
+        ):
+            batch_ok, batch_payload, batch_code = sandbox_service.sandbox_place_split_orders(
+                split_data,
                 api_key,
-                {"apikey": api_key, "order_type": "split"},
+                order_quantities,
                 prefetched_quote=quote_to_use,
             )
+            if batch_code != 0:
+                batch_handled = True
+                if batch_ok:
+                    analyze_results = batch_payload
+                else:
+                    err_msg = (
+                        batch_payload.get("message", "Order placement failed")
+                        if isinstance(batch_payload, dict)
+                        else "Order placement failed"
+                    )
+                    analyze_results = [
+                        {
+                            "order_num": idx + 1,
+                            "quantity": qty,
+                            "status": "error",
+                            "message": err_msg,
+                        }
+                        for idx, qty in enumerate(order_quantities)
+                    ]
 
-            if success:
-                analyze_results.append(
-                    {
-                        "order_num": i + 1,
-                        "quantity": split_size,
-                        "status": "success",
-                        "orderid": response.get("orderid"),
-                    }
-                )
-            else:
-                analyze_results.append(
-                    {
-                        "order_num": i + 1,
-                        "quantity": split_size,
-                        "status": "error",
-                        "message": response.get("message", "Order placement failed"),
-                    }
+        if not batch_handled:
+            for idx, qty in enumerate(order_quantities):
+                order_data = {**split_data, "quantity": str(qty), "apikey": api_key}
+                success, response, status_code = sandbox_fn(
+                    order_data,
+                    api_key,
+                    {"apikey": api_key, "order_type": "split"},
+                    prefetched_quote=quote_to_use,
                 )
 
-        # Place remaining quantity order if any
-        if remaining_qty > 0:
-            order_data = copy.deepcopy(split_data)
-            order_data["quantity"] = str(remaining_qty)
-            order_data["apikey"] = api_key
-
-            success, response, status_code = sandbox_place_order(
-                order_data, api_key, {"apikey": api_key, "order_type": "split"},
-                prefetched_quote=quote_to_use,
-            )
-
-            if success:
-                analyze_results.append(
-                    {
-                        "order_num": num_full_orders + 1,
-                        "quantity": remaining_qty,
-                        "status": "success",
-                        "orderid": response.get("orderid"),
-                    }
-                )
-            else:
-                analyze_results.append(
-                    {
-                        "order_num": num_full_orders + 1,
-                        "quantity": remaining_qty,
-                        "status": "error",
-                        "message": response.get("message", "Order placement failed"),
-                    }
-                )
+                if success:
+                    analyze_results.append(
+                        {
+                            "order_num": idx + 1,
+                            "quantity": qty,
+                            "status": "success",
+                            "orderid": response.get("orderid"),
+                        }
+                    )
+                else:
+                    analyze_results.append(
+                        {
+                            "order_num": idx + 1,
+                            "quantity": qty,
+                            "status": "error",
+                            "message": response.get("message", "Order placement failed"),
+                        }
+                    )
 
         response_data = {
             "mode": "analyze",
@@ -378,29 +396,38 @@ def split_order_with_auth(
         ))
         return False, error_response, 404
 
-    # Process orders sequentially with rate limiting
+    # Process live split orders concurrently in rate-limit-sized waves (up to ORDER_RATE_LIMIT/s)
+    # so 2..10 freeze slices complete in 1 broker RTT (~50-100ms) instead of N * (RTT + 100ms sleep).
     results = []
-    order_delay = get_order_rate_limit()
+    if total_orders == 1:
+        order_data = {**split_data, "quantity": str(order_quantities[0])}
+        results.append(place_single_order(order_data, broker_module, auth_token, 1, 1))
+    else:
+        rate_count = max(1, get_order_rate_limit_count())
+        order_delay = get_order_rate_limit()
+        wave_delay = order_delay * rate_count
+        max_workers = min(total_orders, rate_count)
 
-    # Place full-size orders
-    for i in range(num_full_orders):
-        if i > 0:
-            time.sleep(order_delay)  # Rate limit delay between orders
-        order_data = copy.deepcopy(split_data)
-        order_data["quantity"] = str(split_size)
-        result = place_single_order(order_data, broker_module, auth_token, i + 1, total_orders)
-        results.append(result)
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="split_order") as pool:
+            for wave_start in range(0, total_orders, rate_count):
+                if wave_start > 0:
+                    time.sleep(wave_delay)
+                wave_end = min(wave_start + rate_count, total_orders)
+                futures = [
+                    pool.submit(
+                        place_single_order,
+                        {**split_data, "quantity": str(order_quantities[idx])},
+                        broker_module,
+                        auth_token,
+                        idx + 1,
+                        total_orders,
+                    )
+                    for idx in range(wave_start, wave_end)
+                ]
+                for fut in futures:
+                    results.append(fut.result())
 
-    # Place remaining quantity order if any
-    if remaining_qty > 0:
-        if num_full_orders > 0:
-            time.sleep(order_delay)  # Rate limit delay
-        order_data = copy.deepcopy(split_data)
-        order_data["quantity"] = str(remaining_qty)
-        result = place_single_order(
-            order_data, broker_module, auth_token, total_orders, total_orders
-        )
-        results.append(result)
+        results.sort(key=lambda r: int(r.get("order_num", 0)))
 
     # Log the split order results
     response_data = {

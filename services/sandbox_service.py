@@ -103,6 +103,47 @@ def sandbox_place_order(
         )
 
 
+def sandbox_place_split_orders(
+    split_data: dict[str, Any],
+    api_key: str,
+    quantities: list[int],
+    prefetched_quote: dict[str, Any] | None = None,
+) -> tuple[bool, Any, int]:
+    """Place multiple MARKET split orders in sandbox mode in one atomic batch.
+
+    Returns (success, results_list_or_error_dict, status_code). When
+    status_code == 0, caller should fall back to sequential sandbox_place_order.
+    """
+    try:
+        user_id = get_user_id_from_apikey(api_key)
+        if not user_id:
+            return False, {"status": "error", "message": "Invalid API key", "mode": "analyze"}, 403
+
+        order_manager = OrderManager(user_id)
+        sandbox_order_data = {
+            "symbol": split_data.get("symbol"),
+            "exchange": split_data.get("exchange"),
+            "action": split_data.get("action"),
+            "price": split_data.get("price", 0),
+            "trigger_price": split_data.get("trigger_price", 0),
+            "price_type": split_data.get("pricetype") or split_data.get("price_type", "MARKET"),
+            "product": split_data.get("product") or split_data.get("product_type", "MIS"),
+            "strategy": split_data.get("strategy", ""),
+        }
+        return order_manager.place_split_orders(sandbox_order_data, quantities, prefetched_quote)
+    except Exception as e:
+        logger.exception(f"Error in sandbox_place_split_orders: {e}")
+        return (
+            False,
+            {
+                "status": "error",
+                "message": f"Sandbox batch split placement error: {str(e)}",
+                "mode": "analyze",
+            },
+            500,
+        )
+
+
 def sandbox_modify_order(
     order_data: dict[str, Any], api_key: str, original_data: dict[str, Any]
 ) -> tuple[bool, dict[str, Any], int]:
