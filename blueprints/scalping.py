@@ -22,6 +22,12 @@ from flask import Blueprint, jsonify, request, session
 
 from database.auth_db import get_api_key_for_tradingview
 from database.settings_db import get_analyze_mode
+from services.chart_history_utils import (
+    CHART_INTERVAL_TRADING_DAYS,
+    IST,
+    IST_OFFSET_SECONDS,
+    fetch_chart_candles,
+)
 from services.expiry_service import get_expiry_dates
 from services.history_service import get_history
 from services.option_chain_service import get_option_chain
@@ -38,13 +44,6 @@ scalping_bp = Blueprint("scalping_bp", __name__, url_prefix="/")
 
 # Strategy tag stamped on every scalping order (shown in order/trade books).
 SCALPING_STRATEGY = "Scalping"
-
-# Chart history: IST timezone + per-interval lookback (trading days). The bar
-# time carries a +5h30m offset so lightweight-charts (which renders UTC) shows
-# IST, and the client's live forming candle aligns with the history bars.
-IST = pytz.timezone("Asia/Kolkata")
-IST_OFFSET_SECONDS = 19800
-CHART_INTERVAL_TRADING_DAYS = {"1m": 1, "5m": 3, "15m": 9}
 
 # Order constants enforced on the order endpoint.
 VALID_ACTIONS = {"BUY", "SELL"}
@@ -199,100 +198,20 @@ def chart_history():
         return jsonify({"status": "error", "message": "symbol and exchange are required"}), 400
 
     interval = (request.args.get("interval", "1m") or "1m").strip()
-    if interval not in CHART_INTERVAL_TRADING_DAYS:
-        interval = "1m"
-
-    date_param = (request.args.get("date", "") or "").strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", date_param):
-        start_date = date_param
-        end_date = date_param
-        keep_days = 1
-    else:
-        keep_days = CHART_INTERVAL_TRADING_DAYS[interval]
-        today = datetime.now(IST).date()
-        start_date = (today - timedelta(days=keep_days * 2 + 5)).strftime("%Y-%m-%d")
-        end_date = today.strftime("%Y-%m-%d")
+    date_param = (request.args.get("date", "") or "").strip() or None
 
     try:
-        success, response, status_code = get_history(
+        payload, status_code = fetch_chart_candles(
             symbol=symbol,
             exchange=exchange,
             interval=interval,
-            start_date=start_date,
-            end_date=end_date,
             api_key=api_key,
+            date_param=date_param,
         )
+        return jsonify(payload), status_code
     except Exception as e:
         logger.exception(f"scalping chart history error for {symbol}.{exchange}: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
-
-    if not success:
-        message = response.get("message") if isinstance(response, dict) else str(response)
-        return jsonify(
-            {"status": "error", "message": message or "History fetch failed"}
-        ), status_code
-
-    rows = response.get("data", []) if isinstance(response, dict) else []
-    by_date: dict[str, list] = {}
-    for r in rows:
-        ts = r.get("timestamp")
-        if ts is None:
-            continue
-        try:
-            ts = int(float(ts))
-        except (TypeError, ValueError):
-            continue
-        ist_dt = datetime.fromtimestamp(ts, tz=pytz.utc).astimezone(IST)
-        by_date.setdefault(ist_dt.strftime("%Y-%m-%d"), []).append((ts, r))
-
-    if not by_date:
-        return jsonify(
-            {
-                "status": "success",
-                "symbol": symbol,
-                "exchange": exchange,
-                "interval": interval,
-                "date": None,
-                "candles": [],
-            }
-        ), 200
-
-    selected_dates = sorted(by_date.keys())[-keep_days:]
-    latest_date = selected_dates[-1]
-    day_rows: list = []
-    for dkey in selected_dates:
-        day_rows.extend(by_date[dkey])
-    day_rows.sort(key=lambda x: x[0])
-
-    candles = []
-    for ts, r in day_rows:
-        # 5m/15m timestamps are already minute-aligned, so the minute floor is a
-        # no-op for them; it only normalizes 1m bars.
-        bar_time = ((ts + IST_OFFSET_SECONDS) // 60) * 60
-        try:
-            candles.append(
-                {
-                    "time": bar_time,
-                    "open": float(r.get("open", 0)),
-                    "high": float(r.get("high", 0)),
-                    "low": float(r.get("low", 0)),
-                    "close": float(r.get("close", 0)),
-                    "volume": float(r.get("volume", 0) or 0),
-                }
-            )
-        except (TypeError, ValueError):
-            continue
-
-    return jsonify(
-        {
-            "status": "success",
-            "symbol": symbol,
-            "exchange": exchange,
-            "interval": interval,
-            "date": latest_date,
-            "candles": candles,
-        }
-    ), 200
 
 
 @scalping_bp.route("/scalping/api/all_underlyings", methods=["GET"])
@@ -753,8 +672,10 @@ def _validate_entry(data: dict):
             400,
         )
 
+    split_chunk = 0
     if _is_derivative(exchange):
-        # Derivatives trade in lots: enforce lot-size multiple.
+        # Derivatives trade in lots: enforce lot-size multiple in a single lookup
+        # that also computes the freeze-safe split chunk for _place_entry.
         if lots is not None:
             try:
                 lots = int(lots)
@@ -762,9 +683,21 @@ def _validate_entry(data: dict):
                 return None, ({"status": "error", "message": "lots must be an integer"}, 400)
             if lots < 1:
                 return None, ({"status": "error", "message": "lots must be at least 1"}, 400)
-        qty_err = _validate_quantity(symbol, exchange, quantity)
-        if qty_err:
-            return None, ({"status": "error", "message": qty_err}, 400)
+        lotsize, chunk = _lot_rules(symbol, exchange)
+        if lotsize <= 0:
+            return None, (
+                {"status": "error", "message": f"Unknown symbol or lot size unavailable: {symbol}"},
+                400,
+            )
+        if quantity % lotsize != 0:
+            return None, (
+                {
+                    "status": "error",
+                    "message": f"quantity must be a whole number of lots (lot size {lotsize})",
+                },
+                400,
+            )
+        split_chunk = chunk if chunk > 0 and quantity > chunk else 0
     # Equity (NSE/BSE) trades in whole shares; quantity bounds above are sufficient.
 
     return (
@@ -775,13 +708,23 @@ def _validate_entry(data: dict):
             "product": product,
             "quantity": quantity,
             "lots": lots,
+            "split_chunk": split_chunk,
         },
         None,
     )
 
 
 def _place_entry(
-    symbol, exchange, action, product, quantity, api_key, auth_token, broker, ltp=None
+    symbol,
+    exchange,
+    action,
+    product,
+    quantity,
+    api_key,
+    auth_token,
+    broker,
+    ltp=None,
+    split_chunk=None,
 ):
     """Place a freeze-safe MARKET entry and track the instrument on success.
 
@@ -803,9 +746,12 @@ def _place_entry(
             prefetched_quote = None
 
     # Auto-split entry orders that exceed the exchange freeze limit, just like
-    # _reducing_exit already does for close/SL orders. Chunk = the largest
-    # whole-lot quantity a single order may carry; 0 means one order suffices.
-    split_chunk = _entry_split_chunk(symbol, exchange, quantity) if _is_derivative(exchange) else 0
+    # _reducing_exit already does for close/SL orders. Reuse precomputed
+    # split_chunk from _validate_entry when available to avoid a duplicate DB lookup.
+    if split_chunk is None:
+        split_chunk = (
+            _entry_split_chunk(symbol, exchange, quantity) if _is_derivative(exchange) else 0
+        )
 
     if split_chunk:
         # Quantity exceeds the freeze limit — route through split_order_service.
@@ -822,7 +768,11 @@ def _place_entry(
             "product": product,
         }
         success, response, status_code = split_order(
-            split_data=split_data, api_key=api_key, auth_token=auth_token, broker=broker
+            split_data=split_data,
+            api_key=api_key,
+            auth_token=auth_token,
+            broker=broker,
+            prefetched_quote=prefetched_quote,
         )
     else:
         from services.place_order_service import place_order
@@ -878,6 +828,7 @@ def order():
         auth_token,
         broker,
         ltp=data.get("ltp"),
+        split_chunk=values.get("split_chunk"),
     )
     return jsonify(response), status_code
 
@@ -955,7 +906,9 @@ def cancel_limit():
     return jsonify({"status": "success", "data": row})
 
 
-def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, broker, api_key):
+def _reducing_exit(
+    symbol, exchange, product, action, quantity, auth_token, broker, api_key, ltp=None
+):
     """Freeze-safe, whole-lot risk-reducing exit. Returns (success, response, code).
 
     Requires whole-lot quantities for derivatives and splits into freeze-sized
@@ -963,6 +916,15 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
     freeze limit. Used by both close_leg (single) and close_all (per scalping
     position).
     """
+    prefetched_quote = None
+    if ltp is not None:
+        try:
+            ltp_val = float(ltp)
+            if ltp_val > 0:
+                prefetched_quote = {"ltp": ltp_val}
+        except (TypeError, ValueError):
+            prefetched_quote = None
+
     split_chunk = 0  # max whole-lot quantity per order (0 => no chunking)
     if _is_derivative(exchange):
         lotsize, chunk = _lot_rules(symbol, exchange)
@@ -996,7 +958,11 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
             "product": product,
         }
         success, response, status_code = split_order(
-            split_data=split_data, api_key=api_key, auth_token=auth_token, broker=broker
+            split_data=split_data,
+            api_key=api_key,
+            auth_token=auth_token,
+            broker=broker,
+            prefetched_quote=prefetched_quote,
         )
         # A split with failed chunks is NOT a success: part of the position
         # is still open, so callers (the risk monitor's SL/target exit, manual
@@ -1047,7 +1013,13 @@ def _reducing_exit(symbol, exchange, product, action, quantity, auth_token, brok
         "product": product,
         "quantity": quantity,
     }
-    return place_order(order_data=order_data, api_key=api_key, auth_token=auth_token, broker=broker)
+    return place_order(
+        order_data=order_data,
+        api_key=api_key,
+        auth_token=auth_token,
+        broker=broker,
+        prefetched_quote=prefetched_quote,
+    )
 
 
 @scalping_bp.route("/scalping/api/close_leg", methods=["POST"])
@@ -1060,6 +1032,11 @@ def close_leg():
     exchange = (data.get("exchange") or "").strip().upper()
     action = (data.get("action") or "").strip().upper()
     product = (data.get("product") or "NRML").strip().upper()
+    try:
+        raw_ltp = data.get("ltp")
+        ltp = float(raw_ltp) if raw_ltp is not None else None
+    except (TypeError, ValueError):
+        ltp = None
 
     try:
         quantity = int(data.get("quantity", 0))
@@ -1086,7 +1063,7 @@ def close_leg():
         return jsonify(err), code
 
     success, response, status_code = _reducing_exit(
-        symbol, exchange, product, action, quantity, auth_token, broker, api_key
+        symbol, exchange, product, action, quantity, auth_token, broker, api_key, ltp=ltp
     )
     return jsonify(response), status_code
 

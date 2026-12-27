@@ -10,6 +10,7 @@ persists each active leg's SL config so it survives a page reload — keyed by
 """
 
 import logging
+import threading
 
 from sqlalchemy import (
     Boolean,
@@ -350,12 +351,27 @@ def delete_sl_state(symbol: str, exchange: str, product: str, mode: str | None =
         return False
 
 
+_tracked_lock = threading.Lock()
+_tracked_cache: set[tuple[int, str, str, str, str]] = set()
+
+
+def _tracked_bind_id() -> int:
+    bind = getattr(db_session, "bind", None)
+    return id(bind) if bind is not None else id(db_session)
+
+
 def track_symbol(symbol: str, exchange: str, product: str, mode: str = "analyze") -> bool:
     """Record a (symbol, exchange, product, mode) as part of the scalping list.
 
     The trading mode is part of the key so analyze (sandbox) and live lists are
     truly segregated — the same leg can appear independently in both. Idempotent.
+    Uses a process-local cache keyed by DB bind + leg so repeat orders skip SQLite.
     """
+    cache_key = (_tracked_bind_id(), symbol, exchange, product, mode)
+    with _tracked_lock:
+        if cache_key in _tracked_cache:
+            return True
+
     try:
         exists = (
             db_session.query(ScalpingTrackedSymbol)
@@ -367,6 +383,8 @@ def track_symbol(symbol: str, exchange: str, product: str, mode: str = "analyze"
                 ScalpingTrackedSymbol(symbol=symbol, exchange=exchange, product=product, mode=mode)
             )
             db_session.commit()
+        with _tracked_lock:
+            _tracked_cache.add(cache_key)
         return True
     except Exception as e:
         logger.exception(f"Error tracking scalping symbol: {e}")
@@ -398,6 +416,13 @@ def clear_tracked_symbols(mode: str | None = None) -> bool:
             q = q.filter_by(mode=mode)
         q.delete()
         db_session.commit()
+        with _tracked_lock:
+            if mode is None:
+                _tracked_cache.clear()
+            else:
+                stale = [k for k in _tracked_cache if k[4] == mode]
+                for k in stale:
+                    _tracked_cache.discard(k)
         return True
     except Exception as e:
         logger.exception(f"Error clearing scalping tracked symbols: {e}")

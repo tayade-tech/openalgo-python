@@ -25,14 +25,11 @@ import {
 } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { scalpingApi } from '@/api/scalping'
+import { BarCountdownBadge } from '@/components/chart/BarCountdownBadge'
 import { useMarketData } from '@/hooks/useMarketData'
+import { formatIntervalLabel, istBucketStart } from '@/lib/chart/barTimer'
 import { priceDecimals } from '@/lib/scalpingPrice'
 import { useThemeStore } from '@/stores/themeStore'
-
-// Matches the IST shift the backend bakes into bar times so live bars line up
-// with history bars. 5h30m = 19800s, a whole multiple of 60/300/900s.
-const IST_OFFSET = 19800
-const INTERVAL_SEC: Record<string, number> = { '1m': 60, '5m': 300, '15m': 900 }
 
 const UP = '#26a69a'
 const DOWN = '#ef5350'
@@ -91,7 +88,6 @@ export function ScalpChart({
   const idxByTimeRef = useRef<Map<number, number>>(new Map())
   const currentBucketRef = useRef<number | null>(null)
   const tradingDateRef = useRef<string | null>(null)
-  const intervalSecRef = useRef<number>(INTERVAL_SEC[interval] ?? 60)
   const intervalRef = useRef<string>(interval)
   const barStartVolRef = useRef<number | null>(null)
   const readyRef = useRef(false)
@@ -177,7 +173,7 @@ export function ScalpChart({
       const { title: titleColor, muted } = colorsRef.current
       el.innerHTML =
         `<div style="color:${titleColor};font-weight:600">${symbol} ` +
-        `<span style="color:${muted};font-weight:500">· ${intervalRef.current} · ${exchange}</span></div>` +
+        `<span style="color:${muted};font-weight:500">· ${formatIntervalLabel(intervalRef.current)} · ${exchange}</span></div>` +
         `<div style="color:${col};margin-top:1px">O${fmtPrice(bar.open, decimals)} H${fmtPrice(bar.high, decimals)} ` +
         `L${fmtPrice(bar.low, decimals)} C${fmtPrice(bar.close, decimals)} ${sign}${fmtPrice(chg, decimals)} (${sign}${pct.toFixed(2)}%)</div>` +
         `<div style="color:${muted};margin-top:1px">Volume <span style="color:${col}">${fmtVol(bar.volume)}</span></div>`
@@ -211,9 +207,11 @@ export function ScalpChart({
     idxByTimeRef.current = new Map()
     currentBucketRef.current = null
     barStartVolRef.current = null
-    intervalSecRef.current = INTERVAL_SEC[interval] ?? 60
     intervalRef.current = interval
     readyRef.current = false
+    chart.applyOptions({
+      timeScale: { timeVisible: !['D', 'W', 'M', 'Q', 'Y'].includes(interval) },
+    })
     setStatus('loading...')
 
     const applyModel = (preserveRange: boolean) => {
@@ -226,7 +224,13 @@ export function ScalpChart({
       const ts = chart.timeScale()
       const range = preserveRange ? ts.getVisibleLogicalRange() : null
       candle.setData(
-        arr.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close }))
+        arr.map((k) => ({
+          time: k.time as UTCTimestamp,
+          open: k.open,
+          high: k.high,
+          low: k.low,
+          close: k.close,
+        }))
       )
       vol.setData(
         arr.map((k) => ({
@@ -366,9 +370,10 @@ export function ScalpChart({
     if (!candle || !vol || !readyRef.current || ltp == null || !Number.isFinite(ltp)) return
 
     const parsed = ts ? Date.parse(ts) : Number.NaN
-    const epochUtc = Number.isNaN(parsed) ? Math.floor(Date.now() / 1000) : Math.floor(parsed / 1000)
-    const sec = intervalSecRef.current
-    const bucket = Math.floor((epochUtc + IST_OFFSET) / sec) * sec
+    const epochUtc = Number.isNaN(parsed)
+      ? Math.floor(Date.now() / 1000)
+      : Math.floor(parsed / 1000)
+    const bucket = istBucketStart(epochUtc, intervalRef.current)
     const cur = currentBucketRef.current
 
     let bar: Candle
@@ -408,7 +413,13 @@ export function ScalpChart({
     }
 
     const color = bar.close >= bar.open ? VOL_UP : VOL_DOWN
-    candle.update({ time: bar.time as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close })
+    candle.update({
+      time: bar.time as UTCTimestamp,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+    })
     vol.update({ time: bar.time as UTCTimestamp, value: bar.volume, color })
     renderLegendRef.current()
     // Clear the live-only "waiting for ticks" placeholder once a bar exists.
@@ -430,6 +441,7 @@ export function ScalpChart({
         ref={legendRef}
         className="pointer-events-none absolute left-2.5 top-2 z-10 font-mono text-[11px] leading-tight"
       />
+      <BarCountdownBadge interval={interval} showInterval className="absolute right-2 top-2 z-10" />
       {status && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
           {status}

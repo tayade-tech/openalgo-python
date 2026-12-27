@@ -519,30 +519,30 @@
 /* Multi-color neon glow on handle hover */
 .react-flow__handle:hover {
   box-shadow:
-    0 0 4px #e879f9,
-    0 0 8px #e879f9,
-    0 0 12px rgba(232, 121, 249, 0.6),
-    0 0 16px rgba(34, 211, 238, 0.3);
+          0 0 4px #e879f9,
+          0 0 8px #e879f9,
+          0 0 12px rgba(232, 121, 249, 0.6),
+          0 0 16px rgba(34, 211, 238, 0.3);
 }
 
 /* Glow during connection drag */
 .react-flow__handle.connectingto,
 .react-flow__handle.connectingfrom {
   box-shadow:
-    0 0 4px #e879f9,
-    0 0 8px #e879f9,
-    0 0 12px rgba(232, 121, 249, 0.6),
-    0 0 16px rgba(34, 211, 238, 0.3);
+          0 0 4px #e879f9,
+          0 0 8px #e879f9,
+          0 0 12px rgba(232, 121, 249, 0.6),
+          0 0 16px rgba(34, 211, 238, 0.3);
 }
 
 /* Bright cyan glow when hovering over valid target */
 .react-flow__handle.valid {
   background: #22d3ee !important;
   box-shadow:
-    0 0 4px #22d3ee,
-    0 0 8px #22d3ee,
-    0 0 12px rgba(34, 211, 238, 0.6),
-    0 0 16px rgba(232, 121, 249, 0.3);
+          0 0 4px #22d3ee,
+          0 0 8px #22d3ee,
+          0 0 12px rgba(34, 211, 238, 0.6),
+          0 0 16px rgba(232, 121, 249, 0.3);
 }
 
 .react-flow__edge-path {
@@ -626,20 +626,20 @@
   border-color: #e879f9;
   box-shadow:
     /* Pink/magenta - subtle outer glow */
-    0 0 3px #e879f9,
-    0 0 6px rgba(232, 121, 249, 0.5),
-    /* Cyan accent */
-    inset 0 0 2px rgba(34, 211, 238, 0.3);
+          0 0 3px #e879f9,
+          0 0 6px rgba(232, 121, 249, 0.5),
+            /* Cyan accent */
+          inset 0 0 2px rgba(34, 211, 238, 0.3);
 }
 
 .workflow-node.selected {
   border-color: #22d3ee;
   box-shadow:
     /* Cyan - subtle outer glow */
-    0 0 3px #22d3ee,
-    0 0 6px rgba(34, 211, 238, 0.5),
-    /* Pink accent */
-    inset 0 0 2px rgba(232, 121, 249, 0.3);
+          0 0 3px #22d3ee,
+          0 0 6px rgba(34, 211, 238, 0.5),
+            /* Pink accent */
+          inset 0 0 2px rgba(232, 121, 249, 0.3);
 }
 
 /* Node type indicators */
@@ -948,4 +948,20 @@
      triplet in some scopes and an oklch value in others, so wrapping it would
      be invalid under half of them. The editor already sets its own colour. */
   color: inherit;
+}
+
+/* Mobile scalping orientation refinements */
+@media (max-width: 960px) and (max-height: 480px) and (orientation: landscape) {
+  [data-testid="mobile-horizontal-scalping"] [data-slot="select-trigger"],
+  [data-testid="mobile-horizontal-scalping"] input {
+    height: 1.5rem;
+    font-size: 0.6875rem;
+    padding-inline: 0.375rem;
+  }
+}
+
+@media (max-width: 768px) and (orientation: portrait) {
+  [data-testid="mobile-horizontal-scalping"] button {
+    touch-action: manipulation;
+  }
 }

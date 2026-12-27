@@ -16,6 +16,8 @@ export function lookbackDays(interval: string): number {
   if (interval === 'D') return 3 * 365
   if (interval === 'W') return 5 * 365
   if (interval === 'M') return 10 * 365
+  if (interval === 'Q') return 15 * 365
+  if (interval === 'Y') return 25 * 365
   return 30
 }
 
@@ -34,6 +36,8 @@ export interface IntervalData {
   days?: string[]
   weeks?: string[]
   months?: string[]
+  quarters?: string[]
+  years?: string[]
 }
 
 export interface IntervalGroup {
@@ -50,6 +54,8 @@ export function intervalGroups(data: IntervalData): IntervalGroup[] {
     ['days', data.days],
     ['weeks', data.weeks],
     ['months', data.months],
+    ['quarters', data.quarters],
+    ['years', data.years],
   ]
   return order
     .filter(([, arr]) => arr?.length)

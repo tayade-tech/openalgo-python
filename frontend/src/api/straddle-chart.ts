@@ -29,6 +29,11 @@ export interface IntervalsData {
   seconds: string[]
   minutes: string[]
   hours: string[]
+  days?: string[]
+  weeks?: string[]
+  months?: string[]
+  quarters?: string[]
+  years?: string[]
 }
 
 export interface IntervalsResponse {

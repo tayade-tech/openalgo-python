@@ -479,7 +479,15 @@ class ScalpingRiskMonitor:
             from blueprints.scalping import _reducing_exit
 
             ok, resp, _code = _reducing_exit(
-                symbol, exchange, product, action, qty, auth_token, broker, exit_api_key
+                symbol,
+                exchange,
+                product,
+                action,
+                qty,
+                auth_token,
+                broker,
+                exit_api_key,
+                ltp,
             )
             if ok:
                 self._clear_state(key, symbol, exchange, product, mode)

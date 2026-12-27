@@ -1,6 +1,8 @@
 # database/sandbox_db.py
 
 import os
+import threading
+import time
 from datetime import datetime
 
 import pytz
@@ -648,14 +650,41 @@ def init_default_config():
             db_session.rollback()
             logger.exception(f"Error adding config {config['config_key']}: {e}")
 
+    with _config_cache_lock:
+        _config_cache.clear()
+
+
+_config_cache: dict[tuple[int, str], tuple[float, object]] = {}
+_config_cache_lock = threading.Lock()
+_CONFIG_CACHE_TTL_SEC = 5.0
+_CONFIG_MISSING = object()
+
+
+def _config_bind_id() -> int:
+    try:
+        return id(db_session.get_bind())
+    except Exception:
+        return id(engine)
+
 
 def get_config(config_key, default=None):
-    """Get configuration value by key"""
+    """Get configuration value by key (cached briefly to avoid per-order DB storms)."""
+    bind_id = _config_bind_id()
+    cache_key = (bind_id, config_key)
+    now = time.monotonic()
+    with _config_cache_lock:
+        cached = _config_cache.get(cache_key)
+        if cached is not None:
+            expires_at, value = cached
+            if now < expires_at:
+                return default if value is _CONFIG_MISSING else value
+
     try:
         config = SandboxConfig.query.filter_by(config_key=config_key).first()
-        if config:
-            return config.config_value
-        return default
+        value = config.config_value if config else _CONFIG_MISSING
+        with _config_cache_lock:
+            _config_cache[cache_key] = (time.monotonic() + _CONFIG_CACHE_TTL_SEC, value)
+        return default if value is _CONFIG_MISSING else value
     except Exception as e:
         logger.exception(f"Error fetching config {config_key}: {e}")
         return default
@@ -675,6 +704,8 @@ def set_config(config_key, config_value, description=None):
             )
             db_session.add(config)
         db_session.commit()
+        with _config_cache_lock:
+            _config_cache.pop((_config_bind_id(), config_key), None)
         logger.info(f"Updated config: {config_key} = {config_value}")
         return True
     except Exception as e:

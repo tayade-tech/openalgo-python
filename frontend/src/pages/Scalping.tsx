@@ -1,7 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Smartphone } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { scalpingApi } from '@/api/scalping'
 import { type QuotesData, tradingApi } from '@/api/trading'
+import { MobileHorizontalScalping } from '@/components/scalping/MobileHorizontalScalping'
 import { ScalpChart } from '@/components/scalping/ScalpChart'
 import { SetSLDialog } from '@/components/scalping/SetSLDialog'
 import { useSocketContext } from '@/components/socket/SocketProvider'
@@ -30,6 +33,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useMarketData } from '@/hooks/useMarketData'
 import { useOrderEventRefresh } from '@/hooks/useOrderEventRefresh'
 import { findLegSL, type SLState, useTrailingSL } from '@/hooks/useTrailingSL'
+import { ALL_CHART_INTERVALS, formatIntervalLabel } from '@/lib/chart/barTimer'
+import { estimateOrderCharges, estimateTradesCharges } from '@/lib/scalpingFees'
 import { priceDecimals } from '@/lib/scalpingPrice'
 import { buildPositionRows } from '@/lib/scalpingRows'
 import { mergeTick, type TickView } from '@/lib/scalpingTick'
@@ -55,14 +60,15 @@ const DEFAULT_STRIKE_COUNT = 20
 // so this is only the single-order slice size, not an input ceiling.
 const DEFAULT_PER_ORDER_LOTS = 50
 const MAX_ENTRY_QUANTITY = 100_000 // server sanity ceiling (MAX_ORDER_QUANTITY)
-const ORDER_COOLDOWN_MS = 120 // min gap between two order fires (anti double-fire)
+const ORDER_COOLDOWN_MS = 50 // per-leg min gap between two identical fires (allows instant CE+PE flips)
 const ARMED_STORAGE_KEY = 'scalping.armed'
 // Live charts are OFF by default (opt-in). Three live candlestick charts each
 // open their own market-data subscription and poll broker history, so keeping
 // them off unless wanted spares CPU/network. The choice persists across reloads.
 const CHARTS_STORAGE_KEY = 'scalping.showCharts'
 const CHART_TF_STORAGE_KEY = 'scalping.chartTf'
-const CHART_TIMEFRAMES = ['1m', '5m', '15m'] as const
+const CHART_TIMEFRAMES = ALL_CHART_INTERVALS
+const QUICK_CHART_TIMEFRAMES = ['1m', '5m', '15m', '1h', 'D'] as const
 
 // NSE/BSE = equity; NFO/BFO/MCX/CDS = derivatives (options + futures).
 type ScalpingExchange = 'NSE' | 'BSE' | 'NFO' | 'BFO' | 'MCX' | 'CDS'
@@ -277,7 +283,19 @@ export default function Scalping() {
   const apiKey = useAuthStore((s) => s.apiKey)
   const user = useAuthStore((s) => s.user)
   const appMode = useThemeStore((s) => s.appMode) // 'live' | 'analyzer'
+  const toggleAppMode = useThemeStore((s) => s.toggleAppMode)
+  const isTogglingMode = useThemeStore((s) => s.isTogglingMode)
   const queryClient = useQueryClient()
+
+  const handleToggleAppMode = useCallback(async () => {
+    const result = await toggleAppMode()
+    if (result.success) {
+      const newMode = useThemeStore.getState().appMode
+      showToast.success(`Switched to ${newMode === 'live' ? 'Live' : 'Analyze'} mode`)
+    } else if (result.message && result.message !== 'Already toggling') {
+      showToast.error(result.message)
+    }
+  }, [toggleAppMode])
 
   // Exchange / segment. NSE/BSE = Equity; NFO/BFO/MCX/CDS = derivatives with
   // Options (dual-leg CE/PE) or Futures (single instrument). Default = NFO.
@@ -321,6 +339,52 @@ export default function Scalping() {
   // Shared timeframe for the live charts (OpenAlgo interval format). One switch
   // flips every chart (CE / underlying / PE, or the single instrument) at once.
   const [chartTf, setChartTf] = useState<string>(loadChartTf)
+
+  // Mobile horizontal (landscape) compact cockpit: auto-activates on mobile
+  // landscape screens (max-height: 540px, orientation: landscape, max-width: 960px),
+  // and can also be toggled manually from the header or exited anytime.
+  const [isMobileLandscape, setIsMobileLandscape] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia(
+      '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+    ).matches
+  })
+  const [horizontalOverride, setHorizontalOverride] = useState<boolean | null>(null)
+  const isHorizontalView = horizontalOverride ?? isMobileLandscape
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const checkLandscape = () => {
+      const matched =
+        typeof window.matchMedia === 'function'
+          ? window.matchMedia(
+              '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+            ).matches
+          : window.innerHeight <= 540 &&
+            window.innerWidth <= 960 &&
+            window.innerWidth > window.innerHeight
+      setIsMobileLandscape(matched)
+      // Reset manual exit override when leaving mobile landscape so rotating back activates cleanly
+      if (!matched) setHorizontalOverride((prev) => (prev === false ? null : prev))
+    }
+
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(
+            '(max-height: 540px) and (orientation: landscape) and (max-width: 960px)'
+          )
+        : null
+
+    checkLandscape()
+    mq?.addEventListener('change', checkLandscape)
+    window.addEventListener('resize', checkLandscape)
+    window.addEventListener('orientationchange', checkLandscape)
+    return () => {
+      mq?.removeEventListener('change', checkLandscape)
+      window.removeEventListener('resize', checkLandscape)
+      window.removeEventListener('orientationchange', checkLandscape)
+    }
+  }, [])
 
   // Global predefined SL / Target — when enabled, auto-attached to every new entry.
   // Value is in points or percent of entry (default points).
@@ -554,6 +618,12 @@ export default function Scalping() {
     enabled: !!apiKey,
     refetchOnWindowFocus: true,
   })
+  const { data: fundsResp } = useQuery({
+    queryKey: ['scalping', 'funds', appMode],
+    queryFn: () => tradingApi.getFunds(apiKey ?? ''),
+    enabled: !!apiKey,
+    refetchOnWindowFocus: true,
+  })
   // The scalping list: instruments this terminal has traded (scopes the book to
   // the scalping strategy, since broker positions carry no strategy tag).
   const { data: trackedResp } = useQuery({
@@ -599,6 +669,7 @@ export default function Scalping() {
       queryClient.invalidateQueries({ queryKey: ['scalping', 'orders'] })
       queryClient.invalidateQueries({ queryKey: ['scalping', 'trades'] })
       queryClient.invalidateQueries({ queryKey: ['scalping', 'tracked'] })
+      queryClient.invalidateQueries({ queryKey: ['scalping', 'funds'] })
     }
     const since = Date.now() - lastRefreshRef.current
     if (since >= REFRESH_THROTTLE_MS) {
@@ -636,11 +707,29 @@ export default function Scalping() {
     if (optionsMode && underlyingSym && underlyingExch) add(underlyingSym, underlyingExch)
     if (ceLeg) add(ceLeg.symbol, ceLeg.exchange)
     if (peLeg) add(peLeg.symbol, peLeg.exchange)
+    if (isHorizontalView && optionsMode && foExchange) {
+      for (const row of chain) {
+        if (row.ce?.symbol) add(row.ce.symbol, foExchange)
+        if (row.pe?.symbol) add(row.pe.symbol, foExchange)
+      }
+    }
     if (singleLeg) add(singleLeg.symbol, singleLeg.exchange)
     for (const p of positions) add(p.symbol, p.exchange)
     for (const t of trades) add(t.symbol, t.exchange)
     return list
-  }, [optionsMode, underlyingSym, underlyingExch, ceLeg, peLeg, singleLeg, positions, trades])
+  }, [
+    optionsMode,
+    underlyingSym,
+    underlyingExch,
+    ceLeg,
+    peLeg,
+    isHorizontalView,
+    foExchange,
+    chain,
+    singleLeg,
+    positions,
+    trades,
+  ])
 
   const {
     data: marketData,
@@ -781,8 +870,57 @@ export default function Scalping() {
         notation: 'compact',
         maximumFractionDigits: 2,
       }),
+      fee: new Intl.NumberFormat('en-IN', {
+        style: 'currency',
+        currency,
+        maximumFractionDigits: 2,
+      }),
     }
   }, [user?.broker])
+
+  const availableCapital = useMemo(() => {
+    const raw = fundsResp?.data?.availablecash
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+  const usedMargin = useMemo(() => {
+    const raw = fundsResp?.data?.utiliseddebits
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+  const collateral = useMemo(() => {
+    const raw = fundsResp?.data?.collateral
+    if (raw === undefined || raw === null) return null
+    const num = Number(raw)
+    return Number.isFinite(num) ? num : null
+  }, [fundsResp])
+
+  const sessionFeeSummary = useMemo(() => estimateTradesCharges(scopedTrades), [scopedTrades])
+  const nextOrderFee = useMemo(() => {
+    const refOrderValue = optionsMode ? (ceOrderValue ?? peOrderValue) : orderValue
+    return estimateOrderCharges({
+      orderValue: refOrderValue,
+      lots,
+      perOrderLots,
+      segment,
+      exchange: optionsMode || segment === 'FUTURES' ? foExchange : exchange,
+      product,
+      action: 'BUY',
+    })
+  }, [
+    optionsMode,
+    ceOrderValue,
+    peOrderValue,
+    orderValue,
+    lots,
+    perOrderLots,
+    segment,
+    foExchange,
+    exchange,
+    product,
+  ])
 
   // Set-SL dialog targets one (symbol, exchange, product) leg at a time. The
   // product is carried on the target so a per-row SL edits the correct MIS/NRML SL.
@@ -860,7 +998,7 @@ export default function Scalping() {
   // Min gap between two order fires. Bounds the rate (prevents accidental
   // double-taps and held-key bursts) while still allowing deliberate fast
   // scalping. Held-key auto-repeat is additionally filtered via e.repeat below.
-  const lastFireRef = useRef(0)
+  const lastFireMapRef = useRef<Map<string, number>>(new Map())
 
   // Armed synthetic limits (WebSocket-triggered entries): loaded once per
   // trading mode and refreshed by the monitor's 'scalping_limit_update'
@@ -986,8 +1124,10 @@ export default function Scalping() {
         return
       }
       const now = Date.now()
-      if (now - lastFireRef.current < ORDER_COOLDOWN_MS) return
-      lastFireRef.current = now
+      const legFireKey = `${leg.exchange}:${leg.symbol}:${action}`
+      const lastLegFire = lastFireMapRef.current.get(legFireKey) ?? 0
+      if (now - lastLegFire < ORDER_COOLDOWN_MS) return
+      lastFireMapRef.current.set(legFireKey, now)
       // Equity trades in whole shares (no lots); derivatives in lots * lot size.
       const isEquity = s.segment === 'EQUITY'
       const quantity = isEquity ? s.equityShares : s.lots * leg.lotsize
@@ -1113,6 +1253,7 @@ export default function Scalping() {
           action,
           quantity: Math.abs(row.netQty),
           product: row.product,
+          ltp: row.ltp > 0 ? row.ltp : undefined,
         })
         if (res.status !== 'success' && appMode === 'live') {
           showToast.error(res.message ?? 'Close failed', 'orders')
@@ -1226,11 +1367,148 @@ export default function Scalping() {
         ? { label: 'Connecting…', variant: 'secondary' as const }
         : { label: 'Disconnected', variant: 'destructive' as const }
 
+  const horizontalCockpit = isHorizontalView ? (
+    <MobileHorizontalScalping
+      armed={armed}
+      setArmed={setArmed}
+      onExit={() => setHorizontalOverride(false)}
+      wsBadge={wsBadge}
+      isAuthenticated={isAuthenticated}
+      isFallbackMode={isFallbackMode}
+      lastLatencyMs={lastLatencyMs}
+      appMode={appMode}
+      isTogglingMode={isTogglingMode}
+      onToggleAppMode={handleToggleAppMode}
+      exchanges={EXCHANGES}
+      exchange={exchange}
+      setExchange={(v) => setExchange(v as ScalpingExchange)}
+      segment={segment}
+      setSegment={setSegment}
+      isEquityExch={isEquityExch}
+      optionsMode={optionsMode}
+      isSingle={isSingle}
+      underlying={underlying}
+      allUnderlyings={allUnderlyings}
+      onSelectUnderlying={(nm) => {
+        setUnderlying(nm)
+        setUnderlyingQuery('')
+        setUnderlyingOpen(false)
+        setExpiry('')
+        setCeStrike('')
+        setPeStrike('')
+        setInstrument(null)
+      }}
+      expiry={expiry}
+      setExpiry={setExpiry}
+      expiries={expiries}
+      ceStrike={ceStrike}
+      setCeStrike={setCeStrike}
+      peStrike={peStrike}
+      setPeStrike={setPeStrike}
+      chain={chain}
+      foExchange={foExchange}
+      instrument={instrument}
+      setInstrument={setInstrument}
+      searchQuery={searchQuery}
+      setSearchQuery={setSearchQuery}
+      equityResults={equityResults}
+      futContracts={futContracts}
+      lots={lots}
+      setLots={setLots}
+      setLotsDirect={setLots}
+      maxLots={maxLots}
+      equityShares={equityShares}
+      setEquityShares={setEquityShares}
+      setEquitySharesDirect={setEquityShares}
+      product={product}
+      setProduct={setProduct}
+      orderType={orderType}
+      setOrderType={setOrderType}
+      limitPrice={limitPrice}
+      setLimitPrice={setLimitPrice}
+      predefSlOn={predefSlOn}
+      setPredefSlOn={setPredefSlOn}
+      predefSlValue={predefSlValue}
+      setPredefSlValue={setPredefSlValue}
+      predefSlUnit={predefSlUnit}
+      setPredefSlUnit={setPredefSlUnit}
+      predefTgtOn={predefTgtOn}
+      setPredefTgtOn={setPredefTgtOn}
+      predefTgtValue={predefTgtValue}
+      setPredefTgtValue={setPredefTgtValue}
+      predefTgtUnit={predefTgtUnit}
+      setPredefTgtUnit={setPredefTgtUnit}
+      activeLotsize={activeLotsize}
+      perOrderLots={perOrderLots}
+      ceOrderValue={ceOrderValue}
+      peOrderValue={peOrderValue}
+      orderValue={orderValue}
+      formatOrderValue={(n) => formatOrderValue.compact.format(n)}
+      netQty={netQty}
+      mtm={mtm}
+      availableCapital={availableCapital}
+      usedMargin={usedMargin}
+      collateral={collateral}
+      sessionFee={sessionFeeSummary.total}
+      sessionBrokerage={sessionFeeSummary.brokerage}
+      sessionStatutory={sessionFeeSummary.statutory}
+      sessionOrderCount={sessionFeeSummary.orderCount}
+      nextOrderFee={nextOrderFee}
+      formatFeeValue={(n) =>
+        n >= 1000
+          ? formatOrderValue.compact.format(n)
+          : formatOrderValue.fee.format(Math.round(n * 100) / 100)
+      }
+      ceLeg={ceLeg}
+      peLeg={peLeg}
+      singleLeg={singleLeg}
+      ceTick={ceTick}
+      peTick={peTick}
+      singleTick={singleTick}
+      underlyingTick={underlyingTick}
+      getStrikeLtp={(sym) => getTick(sym, foExchange)?.ltp}
+      underlyingSym={underlyingSym}
+      underlyingExch={underlyingExch}
+      chartTf={chartTf}
+      setChartTf={setChartTf}
+      chartTimeframes={CHART_TIMEFRAMES}
+      onSubmitOrder={submitOrder}
+      onCloseAll={doCloseAll}
+      onCancelAll={doCancelAll}
+      onCloseRow={doCloseRow}
+      onOpenRowSL={(r) =>
+        setSlDialogTarget({
+          symbol: r.symbol,
+          exchange: r.exchange,
+          product: r.product,
+          optionType: r.symbol.endsWith('PE') ? 'PE' : 'CE',
+        })
+      }
+      positionRows={positionRows}
+      pendingLimits={pendingLimits}
+      onCancelLimit={doCancelLimit}
+    />
+  ) : null
+
   return (
     <div className="space-y-4 p-4">
-      <div className="flex items-center justify-between">
+      {horizontalCockpit && typeof document !== 'undefined'
+        ? createPortal(horizontalCockpit, document.body)
+        : horizontalCockpit}
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-bold">Scalping Terminal</h1>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setHorizontalOverride(true)}
+            title="Switch to compact Mobile Horizontal layout"
+            className="gap-1.5"
+          >
+            <Smartphone className="h-4 w-4 rotate-90" />
+            <span className="hidden sm:inline">Horizontal View</span>
+          </Button>
           {lastLatencyMs != null && (
             <span className="font-mono text-xs text-muted-foreground">order {lastLatencyMs}ms</span>
           )}
@@ -1516,29 +1794,42 @@ export default function Scalping() {
           <span className="text-sm font-medium">Charts</span>
         </label>
         {showCharts && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs text-muted-foreground">Timeframe</span>
             <div className="inline-flex items-center rounded-md border p-0.5">
-              {CHART_TIMEFRAMES.map((tf) => (
+              {QUICK_CHART_TIMEFRAMES.map((tf) => (
                 <button
                   type="button"
                   key={tf}
                   onClick={() => setChartTf(tf)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`rounded px-2 py-1 text-xs font-medium transition-colors ${
                     chartTf === tf
                       ? 'bg-primary text-primary-foreground'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  {tf}
+                  {formatIntervalLabel(tf)}
                 </button>
               ))}
             </div>
+            <Select value={chartTf} onValueChange={setChartTf}>
+              <SelectTrigger className="h-7 w-[92px] text-xs" aria-label="All chart timeframes">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CHART_TIMEFRAMES.map((tf) => (
+                  <SelectItem key={tf} value={tf}>
+                    {formatIntervalLabel(tf)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         )}
       </div>
 
       {showCharts &&
+        !isHorizontalView &&
         (isSingle ? (
           <div className="grid grid-cols-1 gap-3">
             <div className="h-[340px]">

@@ -481,10 +481,8 @@ class OrderManager:
                     400,
                 )
 
-            # Check if this order will close/reduce/reverse an existing position
-            existing_position = SandboxPositions.query.filter_by(
-                user_id=self.user_id, symbol=symbol, exchange=exchange, product=product
-            ).first()
+            # Reuse the existing position fetched above to avoid a duplicate query.
+            existing_position = temp_existing_position
 
             # Calculate margin to block based on position impact
             actual_margin_to_block = margin_required
@@ -680,6 +678,26 @@ class OrderManager:
             db_session.add(order)
             db_session.commit()
 
+            # Tag the strategy immediately in sandbox so that marketable orders (which
+            # execute synchronously below and publish fill events) find their tag without
+            # hitting the strategy_pending_fills buffering and pruning path.
+            if strategy:
+                try:
+                    from database.strategy_book_db import record_order_tag
+
+                    record_order_tag(
+                        orderid=str(orderid),
+                        user_id=str(self.user_id),
+                        strategy=strategy,
+                        symbol=symbol,
+                        exchange=exchange,
+                        product=product,
+                    )
+                except Exception as e:
+                    logger.debug(
+                        f"Failed to record strategy tag for sandbox order {orderid}: {e}"
+                    )
+
             logger.info(f"Order placed: {orderid} - {symbol} {action} {quantity} @ {price_type}")
 
             # Announce the accepted order on the real-time order-update stream,
@@ -762,7 +780,12 @@ class OrderManager:
             # immediately above). This prevents the WebSocket engine from
             # re-executing an already completed order, while still tick-monitoring
             # trigger-pending SL/SL-M orders for their trigger price.
-            db_session.refresh(order)
+            # Skip redundant db_session.refresh(order) when MARKET order executed synchronously above
+            already_executed = (
+                price_type == "MARKET" and cached_quote is not None and order.order_status == "complete"
+            )
+            if not already_executed:
+                db_session.refresh(order)
             if order.order_status in ("open", "trigger pending"):
                 try:
                     from sandbox.websocket_execution_engine import (
@@ -784,6 +807,307 @@ class OrderManager:
             return (
                 False,
                 {"status": "error", "message": f"Error placing order: {str(e)}", "mode": "analyze"},
+                500,
+            )
+
+    def place_split_orders(self, order_data, quantities, quote):
+        """Place and immediately fill N MARKET split orders in a single atomic transaction.
+
+        Used by split_order_with_auth (analyze mode) when a valid quote is
+        already available, replacing ~6*N serial SQLite commits with one
+        consolidated commit and one batch strategy-tag write.
+        """
+        import random
+        from types import SimpleNamespace
+
+        from sandbox.execution_engine import ExecutionEngine, quote_looks_stale
+
+        if not quantities:
+            return False, {"status": "error", "message": "No order slices provided", "mode": "analyze"}, 400
+
+        total_qty = sum(quantities)
+        is_valid, validation_msg = self._validate_order({**order_data, "quantity": total_qty})
+        if not is_valid:
+            return False, {"status": "error", "message": validation_msg, "mode": "analyze"}, 400
+
+        symbol = order_data["symbol"]
+        exchange = order_data["exchange"].upper()
+        action = order_data["action"].upper()
+        price_type = order_data["price_type"].upper()
+        product = order_data["product"].upper()
+        strategy = order_data.get("strategy", "")
+
+        if price_type != "MARKET" or not quote or not quote.get("ltp") or quote_looks_stale(quote):
+            return False, None, 0
+
+        try:
+            ltp = Decimal(str(quote["ltp"]))
+            if ltp <= 0:
+                return False, None, 0
+            bid = Decimal(str(quote.get("bid", 0) or 0))
+            ask = Decimal(str(quote.get("ask", 0) or 0))
+        except Exception:
+            return False, None, 0
+
+        execution_price = ask if (action == "BUY" and ask > 0) else (bid if (action == "SELL" and bid > 0) else ltp)
+
+        symbol_obj = get_symbol_info(symbol, exchange)
+        if not symbol_obj:
+            return (
+                False,
+                {
+                    "status": "error",
+                    "message": f"Symbol {symbol} not found on {exchange}",
+                    "mode": "analyze",
+                },
+                400,
+            )
+
+        if exchange in ["NFO", "BFO", "CDS", "BCD", "MCX", "NCDEX", "CRYPTO"]:
+            lot_size = symbol_obj.lotsize or 1
+            for q in quantities:
+                if q % lot_size != 0:
+                    return (
+                        False,
+                        {
+                            "status": "error",
+                            "message": f"Quantity must be in multiples of lot size {lot_size}",
+                            "mode": "analyze",
+                        },
+                        400,
+                    )
+
+        if product == "MIS":
+            from datetime import time as dt_time
+
+            from sandbox.squareoff_manager import SquareOffManager
+
+            som = SquareOffManager()
+            square_off_time = som.square_off_times.get(exchange)
+            if square_off_time:
+                now_ist_check = datetime.now(pytz.timezone("Asia/Kolkata")).time()
+                if now_ist_check >= square_off_time or now_ist_check < dt_time(9, 0):
+                    pos_open = (
+                        SandboxPositions.query.filter_by(
+                            user_id=self.user_id, symbol=symbol, exchange=exchange, product=product
+                        )
+                        .filter(SandboxPositions.quantity != 0)
+                        .first()
+                    )
+                    is_reducing = pos_open and (
+                        (action == "BUY" and pos_open.quantity < 0)
+                        or (action == "SELL" and pos_open.quantity > 0)
+                    )
+                    if not is_reducing:
+                        return (
+                            False,
+                            {
+                                "status": "error",
+                                "message": f"MIS orders cannot be placed after square-off time ({square_off_time.strftime('%H:%M')} IST). Trading resumes at 09:00 AM IST.",
+                                "mode": "analyze",
+                            },
+                            400,
+                        )
+
+        if action == "SELL" and product == "CNC":
+            from database.sandbox_db import SandboxHoldings
+
+            existing_pos_cnc = SandboxPositions.query.filter_by(
+                user_id=self.user_id, symbol=symbol, exchange=exchange, product=product
+            ).first()
+            existing_hold = SandboxHoldings.query.filter_by(
+                user_id=self.user_id, symbol=symbol, exchange=exchange
+            ).first()
+            pos_qty = existing_pos_cnc.quantity if existing_pos_cnc else 0
+            hold_qty = existing_hold.quantity if existing_hold and existing_hold.quantity > 0 else 0
+            total_available = pos_qty + hold_qty
+            if total_available <= 0 or total_qty > total_available:
+                msg = (
+                    f"Cannot sell {symbol} in CNC. No positions or holdings available. CNC (delivery) requires existing shares. Use MIS for intraday short selling."
+                    if total_available <= 0
+                    else f"Cannot sell {total_qty} shares of {symbol} in CNC. Only {total_available} shares available (Position: {pos_qty}, Holdings: {hold_qty})"
+                )
+                return False, {"status": "error", "message": msg, "mode": "analyze"}, 400
+
+        existing_position = SandboxPositions.query.filter_by(
+            user_id=self.user_id, symbol=symbol, exchange=exchange, product=product
+        ).first()
+
+        margin_required, margin_msg = self.fund_manager.calculate_margin_required(
+            symbol, exchange, product, total_qty, ltp, action
+        )
+        if margin_required is None:
+            return (
+                False,
+                {"status": "error", "message": f"Unable to calculate margin: {margin_msg}", "mode": "analyze"},
+                400,
+            )
+
+        actual_margin_to_block = margin_required
+        if existing_position and existing_position.quantity != 0:
+            if (existing_position.quantity > 0 and action == "SELL") or (
+                existing_position.quantity < 0 and action == "BUY"
+            ):
+                existing_qty = abs(existing_position.quantity)
+                if total_qty <= existing_qty:
+                    actual_margin_to_block = Decimal("0")
+                else:
+                    excess_qty = total_qty - existing_qty
+                    actual_margin_to_block, _ = self.fund_manager.calculate_margin_required(
+                        symbol, exchange, product, excess_qty, ltp, action
+                    )
+
+        should_block_margin = (
+            action == "BUY"
+            or is_option(symbol, exchange)
+            or is_future(symbol, exchange)
+            or product in ["MIS", "NRML"]
+        )
+        if not should_block_margin:
+            actual_margin_to_block = Decimal("0")
+
+        try:
+            if should_block_margin and actual_margin_to_block > 0:
+                staged, stage_msg = self.fund_manager.stage_margin_delta(
+                    actual_margin_to_block, f"Split: {symbol} {action} {total_qty}"
+                )
+                if not staged:
+                    db_session.rollback()
+                    return (
+                        False,
+                        {"status": "error", "message": stage_msg, "mode": "analyze"},
+                        400,
+                    )
+
+            now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
+            date_prefix = now_ist.strftime("%y%m%d")
+            base_seq = now_ist.microsecond * 100 + random.randint(0, 99)
+
+            exec_engine = ExecutionEngine()
+            orders = []
+            trades = []
+            tag_entries = []
+            results = []
+            remaining_margin = actual_margin_to_block
+
+            for idx, qty in enumerate(quantities):
+                orderid = f"{date_prefix}{(base_seq + idx) % 100_000_000:08d}"
+                if idx == len(quantities) - 1:
+                    slice_margin = remaining_margin
+                elif actual_margin_to_block > 0 and total_qty > 0:
+                    slice_margin = (actual_margin_to_block * Decimal(qty)) / Decimal(total_qty)
+                    remaining_margin -= slice_margin
+                else:
+                    slice_margin = Decimal("0")
+
+                tradeid = exec_engine._generate_trade_id()
+                orders.append(
+                    SandboxOrders(
+                        orderid=orderid,
+                        user_id=self.user_id,
+                        strategy=strategy,
+                        symbol=symbol,
+                        exchange=exchange,
+                        action=action,
+                        quantity=qty,
+                        price=ltp,
+                        trigger_price=None,
+                        price_type="MARKET",
+                        product=product,
+                        order_status="complete",
+                        average_price=execution_price,
+                        filled_quantity=qty,
+                        pending_quantity=0,
+                        rejection_reason=None,
+                        margin_blocked=slice_margin,
+                        order_timestamp=now_ist,
+                        update_timestamp=now_ist,
+                    )
+                )
+                trades.append(
+                    SandboxTrades(
+                        tradeid=tradeid,
+                        orderid=orderid,
+                        user_id=self.user_id,
+                        symbol=symbol,
+                        exchange=exchange,
+                        action=action,
+                        quantity=qty,
+                        price=execution_price,
+                        product=product,
+                        strategy=strategy,
+                        trade_timestamp=now_ist,
+                    )
+                )
+                if strategy:
+                    tag_entries.append(
+                        {
+                            "orderid": orderid,
+                            "user_id": str(self.user_id),
+                            "strategy": strategy,
+                            "symbol": symbol,
+                            "exchange": exchange,
+                            "product": product,
+                        }
+                    )
+                results.append(
+                    {
+                        "order_num": idx + 1,
+                        "quantity": qty,
+                        "status": "success",
+                        "orderid": orderid,
+                    }
+                )
+
+            db_session.add_all(orders)
+            db_session.add_all(trades)
+
+            if tag_entries:
+                try:
+                    from database.strategy_book_db import record_order_tags_batch
+
+                    record_order_tags_batch(tag_entries)
+                except Exception as e:
+                    logger.debug(f"Failed batch strategy tagging for split orders: {e}")
+
+            aggregate_order = SimpleNamespace(
+                orderid=orders[0].orderid,
+                user_id=self.user_id,
+                symbol=symbol,
+                exchange=exchange,
+                action=action,
+                quantity=total_qty,
+                price_type="MARKET",
+                product=product,
+                strategy=strategy,
+                margin_blocked=actual_margin_to_block,
+            )
+            exec_engine._update_position(aggregate_order, execution_price)
+
+            for ord_obj, trd_obj in zip(orders, trades):
+                exec_engine._publish_fill_event(
+                    orderid=ord_obj.orderid,
+                    tradeid=trd_obj.tradeid,
+                    symbol=symbol,
+                    exchange=exchange,
+                    action=action,
+                    quantity=int(ord_obj.quantity),
+                    price=float(execution_price),
+                    product=product,
+                    strategy=strategy or "",
+                    user_id=self.user_id,
+                    pricetype="MARKET",
+                    trigger_price=0.0,
+                )
+
+            return True, results, 200
+
+        except Exception as e:
+            db_session.rollback()
+            logger.exception(f"Error in batch split order placement: {e}")
+            return (
+                False,
+                {"status": "error", "message": f"Error placing split orders: {str(e)}", "mode": "analyze"},
                 500,
             )
 

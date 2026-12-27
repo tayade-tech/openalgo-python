@@ -20,13 +20,14 @@ import {
   type OIPoint,
   strategyChartApi,
 } from '@/api/strategy-chart'
+import { ALL_CHART_INTERVALS, mergeIntervalOptions } from '@/lib/chart/barTimer'
 import { createMultiStrikeOIFeed, type StrategyFeedRequest } from '@/lib/chart/feeds/strategyFeed'
 import type { StrategyLeg } from '@/lib/strategyMath'
 import { cn } from '@/lib/utils'
 import { useThemeStore } from '@/stores/themeStore'
 import { type ChartTooltipRow, StrategyChartShell } from './StrategyChartShell'
 
-const DEFAULT_INTERVALS = ['1m', '3m', '5m', '10m', '15m', '30m', '1h']
+const DEFAULT_INTERVALS: string[] = [...ALL_CHART_INTERVALS]
 
 /** Per-leg colours, cycled past the tenth leg. */
 const LEG_PALETTE = [
@@ -201,12 +202,17 @@ export default function MultiStrikeOITab({
       try {
         const res = await strategyChartApi.getIntervals()
         if (cancelled || res.status !== 'success' || !res.data) return
-        const all = [
+        const raw = [
           ...(res.data.seconds || []),
           ...(res.data.minutes || []),
           ...(res.data.hours || []),
+          ...(res.data.days || []),
+          ...(res.data.weeks || []),
+          ...(res.data.months || []),
+          ...(res.data.quarters || []),
+          ...(res.data.years || []),
         ]
-        if (all.length === 0) return
+        const all = mergeIntervalOptions(raw)
         setIntervals(all)
         if (!all.includes(interval)) {
           setInterval(all.includes('5m') ? '5m' : (all[0] ?? '5m'))
